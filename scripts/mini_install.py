@@ -10,7 +10,7 @@ ones the Air installed in place (same team and bundle ids), so the App Group dat
 
 Two ways onto the iPad. `link` needs no cable and no shared Wi-Fi: it serves the signed apps to the tailnet only
 (never Funnel; UW Support carries the Gemini key) at https://mini.taild5aa65.ts.net:19795/, the iPad opens that page
-in Safari and taps Install on each, and the serve is removed once both apps were downloaded. `install` uses devicectl,
+in Safari and taps Install on each, and the serve is removed after two hours. `install` uses devicectl,
 which finds the iPad only by Bonjour or a cable, so it works when the iPad is on the mini's own network.
 UW Support embeds the Gemini key from USMLE_support/safari/gemini_api_key.txt (gitignored); without that file the
 build goes on without translation.
@@ -198,8 +198,9 @@ def package(key, product):
     return f"{APPS[key]['name']} {version}"
 
 
-def serve(labels, port=OTA_PORT, timeout=3600):
-    """Serve OTA_DIR to the tailnet until every IPA was downloaded once, then remove the serve."""
+def serve(labels, port=OTA_PORT, minutes=120):
+    """Serve OTA_DIR to the tailnet for a fixed time, then remove the serve. Downloads are logged but do not end
+    the serve early: closing soon after the download left installs stuck at loading on 2026-11-22 and 11-23."""
     buttons = ''.join(f'<a class="btn" href="itms-services://?action=download-manifest&amp;url={OTA_BASE}/{key}.plist">'
                       f'{n}. {label} を入れる</a>\n' for n, (key, label) in enumerate(labels.items(), 1))
     (OTA_DIR / 'index.html').write_text(
@@ -228,13 +229,12 @@ def serve(labels, port=OTA_PORT, timeout=3600):
     server = http.server.ThreadingHTTPServer(('127.0.0.1', port), functools.partial(Handler, directory=str(OTA_DIR)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     run(TAILSCALE, 'serve', '--bg', f'--https={port}', f'http://127.0.0.1:{port}', stdout=subprocess.DEVNULL)
-    print(f'open on the iPad: {OTA_BASE}/ (tailnet only)', flush=True)
+    deadline = time.time() + minutes * 60
+    print(f'open on the iPad: {OTA_BASE}/ (tailnet only) until {time.strftime("%H:%M", time.localtime(deadline))}', flush=True)
     try:
-        deadline = time.time() + timeout
-        while pending and time.time() < deadline:
+        while time.time() < deadline:
             time.sleep(5)
-        time.sleep(30 if not pending else 0)
-        print('all apps downloaded' if not pending else f'stopped waiting; not downloaded: {sorted(pending)}')
+        print('closed; all apps downloaded' if not pending else f'closed; not downloaded: {sorted(pending)}')
     finally:
         subprocess.run([TAILSCALE, 'serve', f'--https={port}', 'off'], stdout=subprocess.DEVNULL)
         server.shutdown()
