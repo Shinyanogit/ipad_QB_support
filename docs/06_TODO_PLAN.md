@@ -153,7 +153,7 @@
 - 将来: UWorld 版（`プログラミング/USMLE_support`）にも同じ流れを展開（単元区分はUW仕様）。
 
 ## Next
-- [x] UW Support 1.7.15 と同居するための除外（2026-11-27、0.1.28、ブランチ `feat/qb-uw-parity`）: UW Support が QB でも解答後に肢ごとの出典（索引）と正誤の演出を出すようになったので、`src/core/qbCopy.ts` の自前UI一覧に足した。コピーの文面は変わらない（`npm test` 通過）。経緯は `../../USMLE_support/docs/TODO_PLAN.md` の 2026-11-27 の項。main への取り込みと iPad への配布は本人の了承待ち
+- [x] UW Support 1.7.15 と同居するための除外（2026-11-27、0.1.28、ブランチ `feat/qb-uw-parity`）: UW Support が QB でも解答後に肢ごとの出典（索引）と正誤の演出を出すようになったので、`src/core/qbCopy.ts` の自前UI一覧に足した。コピーの文面は変わらない（`npm test` 通過）。経緯は `../../USMLE_support/docs/TODO_PLAN.md` の 2026-11-27 の項。2026-11-27 夜に本人の了承で main へ取り込み、push、mini から devicectl で iPad へ入れた（UW Support 1.7.15 と一緒）
 - [ ] `?`（Shift+/）でショートカットのチートシートを開く（2026-11-06、本人の要望）。UW Support と同じ形にそろえる。内容と条件は `../../USMLE_support/docs/TODO_PLAN.md` の中期タスク
 - **保存済み振り返りのVault出力/helper API（優先度上げ・2026-08-19）**。storage.local は
   ブラウザ×プロファイル単位で孤立し、Atlas→Chrome 移行で振り返りが2箇所に分裂した
