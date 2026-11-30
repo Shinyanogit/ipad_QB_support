@@ -860,13 +860,17 @@ ${expl}`].filter(Boolean).join("\n\n");
 
   // src/lib/pageImageDb.ts
   var DB_NAME = "qb_support_reflection_images";
-  var STORE = "questions";
+  var IMAGES = "questions";
+  var RECORDS = "records";
+  var RELAY = "relay";
   var dbPromise = null;
   function openDb() {
     dbPromise || (dbPromise = new Promise((resolve, reject) => {
-      const request = indexedDB.open(DB_NAME, 1);
+      const request = indexedDB.open(DB_NAME, 2);
       request.onupgradeneeded = () => {
-        if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE);
+        for (const name of [IMAGES, RECORDS, RELAY]) {
+          if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name);
+        }
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => {
@@ -880,19 +884,49 @@ ${expl}`].filter(Boolean).join("\n\n");
     }));
     return dbPromise;
   }
-  async function pageImagesGet(key) {
+  async function get(storeName, key) {
     const db = await openDb();
     return new Promise((resolve, reject) => {
-      const request = db.transaction(STORE, "readonly").objectStore(STORE).get(key);
-      request.onsuccess = () => resolve(request.result ?? {});
+      const request = db.transaction(storeName, "readonly").objectStore(storeName).get(key);
+      request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
+  }
+  async function put(storeName, key, value) {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, "readwrite");
+      tx.objectStore(storeName).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
+    });
+  }
+  async function all(storeName) {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const out = [];
+      const request = db.transaction(storeName, "readonly").objectStore(storeName).openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) {
+          resolve(out);
+          return;
+        }
+        out.push([String(cursor.key), cursor.value]);
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error);
+    });
+  }
+  async function pageImagesGet(key) {
+    return await get(IMAGES, key) ?? {};
   }
   async function pageImagesPut(key, imageName, record) {
     const db = await openDb();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, "readwrite");
-      const store = tx.objectStore(STORE);
+      const tx = db.transaction(IMAGES, "readwrite");
+      const store = tx.objectStore(IMAGES);
       let merged = {};
       const read = store.get(key);
       read.onsuccess = () => {
@@ -903,6 +937,24 @@ ${expl}`].filter(Boolean).join("\n\n");
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
     });
+  }
+  function pageRecordGet(questionId) {
+    return get(RECORDS, questionId);
+  }
+  function pageRecordPut(questionId, record) {
+    return put(RECORDS, questionId, record);
+  }
+  function pageRecordsAll() {
+    return all(RECORDS);
+  }
+  function pageImageStoresAll() {
+    return all(IMAGES);
+  }
+  function relayMarkGet(key) {
+    return get(RELAY, key);
+  }
+  function relayMarkPut(key, value) {
+    return put(RELAY, key, value);
   }
 
   // src/core/moshiDom.ts
@@ -4521,8 +4573,137 @@ ${expl}`].filter(Boolean).join("\n\n");
     return normalizeReflectionStore(stored?.[QB_REFLECTION_STORAGE_KEY]);
   }
   async function loadReflectionRecord(questionId) {
-    const store = await loadReflectionStore();
-    return store[questionId] ?? null;
+    const store = await loadReflectionStore().catch(() => ({}));
+    const local = store[questionId] ?? null;
+    if (!imagesInExtensionDb()) return local;
+    let page;
+    try {
+      page = await withStepTimeout(pageRecordGet(questionId), 3e3, "\u632F\u308A\u8FD4\u308A\u306E\u8AAD\u307F\u51FA\u3057");
+    } catch {
+    }
+    if (!page) return local;
+    if (!local) return page;
+    return String(page.updatedAt ?? "") >= String(local.updatedAt ?? "") ? page : local;
+  }
+  var relaySeq = 0;
+  var relayWaiters = /* @__PURE__ */ new Map();
+  window.addEventListener("message", (event) => {
+    const data = event.data;
+    if (event.source !== window || data?.type !== "uw-support:reflection-ack" || !data.id) return;
+    const waiter = relayWaiters.get(data.id);
+    if (waiter) {
+      relayWaiters.delete(data.id);
+      waiter(data);
+    }
+  });
+  function relayToMini(type, payload, timeoutMs = 9e4) {
+    const id = `qb${Date.now().toString(36)}${(relaySeq++).toString(36)}`;
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        relayWaiters.delete(id);
+        resolve(null);
+      }, timeoutMs);
+      relayWaiters.set(id, (ack) => {
+        window.clearTimeout(timer);
+        resolve(ack);
+      });
+      window.postMessage({ type, v: 1, id, ...payload }, "/");
+    });
+  }
+  function relayAvailable() {
+    return new Promise((resolve) => {
+      const onPong = (event) => {
+        if (event.source === window && event.data?.type === "uw-support:relay-pong") {
+          window.removeEventListener("message", onPong);
+          window.clearTimeout(timer);
+          resolve(true);
+        }
+      };
+      const timer = window.setTimeout(() => {
+        window.removeEventListener("message", onPong);
+        resolve(false);
+      }, 2e3);
+      window.addEventListener("message", onPong);
+      window.postMessage({ type: "qb-support:relay-ping" }, "/");
+    });
+  }
+  async function relayRecord(record, backfill = false) {
+    const ack = await relayToMini("qb-support:reflection", { questionId: record.questionId, record, backfill });
+    if (!ack?.ok) return false;
+    await relayMarkPut(`r:${record.questionId}`, String(record.updatedAt ?? "")).catch(() => void 0);
+    return true;
+  }
+  async function relayImage(questionId, image, backfill = false) {
+    if (!image.sha256 || !image.imageDataUrl) return false;
+    const ack = await relayToMini("qb-support:reflection-image", {
+      questionId,
+      imageName: image.imageName,
+      imageDataUrl: image.imageDataUrl,
+      sha256: image.sha256,
+      backfill
+    });
+    if (!ack?.ok || ack.sha256 && ack.sha256 !== image.sha256) return false;
+    await relayMarkPut(`i:${questionId}|${image.imageName}`, image.sha256).catch(() => void 0);
+    return true;
+  }
+  var backfillStarted = false;
+  async function backfillToMini() {
+    if (backfillStarted || !imagesInExtensionDb()) return;
+    backfillStarted = true;
+    if (!await relayAvailable()) {
+      backfillStarted = false;
+      return;
+    }
+    const pause = () => new Promise((resolve) => window.setTimeout(resolve, 700));
+    const records = /* @__PURE__ */ new Map();
+    for (const record of Object.values(await loadReflectionStore().catch(() => ({})))) records.set(record.questionId, record);
+    for (const [questionId, record] of await pageRecordsAll().catch(() => [])) {
+      const held = records.get(questionId);
+      if (!held || String(record.updatedAt ?? "") >= String(held.updatedAt ?? "")) records.set(questionId, record);
+    }
+    let sent = 0, failed = 0;
+    for (const record of records.values()) {
+      if (await relayMarkGet(`r:${record.questionId}`).catch(() => void 0) === String(record.updatedAt ?? "")) continue;
+      if (await relayRecord(record, true)) sent++;
+      else failed++;
+      await pause();
+    }
+    const questions = /* @__PURE__ */ new Set([...records.keys(), ...(await pageImageStoresAll().catch(() => [])).map(([key]) => key.slice(QB_REFLECTION_IMAGE_STORAGE_PREFIX.length))]);
+    const area = webext.storage?.local ?? getStorageArea(false);
+    for (const questionId of questions) {
+      const images = await loadReflectionImageStore(questionId);
+      const legacyKey = getReflectionImageStorageKey(questionId);
+      let legacy = {};
+      try {
+        legacy = area ? normalizeReflectionImageStore((await storageGet(area, legacyKey))?.[legacyKey]) : {};
+      } catch {
+        legacy = {};
+      }
+      const moved = [];
+      for (const image of Object.values(images)) {
+        let onMini = await relayMarkGet(`i:${questionId}|${image.imageName}`).catch(() => void 0) === image.sha256;
+        if (!onMini) {
+          onMini = await relayImage(questionId, image, true);
+          if (onMini) sent++;
+          else failed++;
+          await pause();
+        }
+        if (onMini && legacy[image.imageName]?.sha256 === image.sha256) {
+          try {
+            await pageImagesPut(legacyKey, image.imageName, image);
+            const check = normalizeReflectionImageStore(await pageImagesGet(legacyKey));
+            if (check[image.imageName]?.sha256 === image.sha256 && check[image.imageName]?.imageDataUrl === image.imageDataUrl) moved.push(image.imageName);
+          } catch {
+          }
+        }
+      }
+      if (moved.length && area) {
+        const rest = Object.fromEntries(Object.entries(legacy).filter(([name]) => !moved.includes(name)));
+        await storageSet(area, { [legacyKey]: rest }).catch(() => void 0);
+      }
+    }
+    console.log("[QB_SUPPORT][relay] backfill done", { sent, failed });
+    if (failed) backfillStarted = false;
   }
   async function loadReflectionDataForContext(context) {
     const [saved, savedImages] = await Promise.all([
@@ -4569,10 +4750,11 @@ ${expl}`].filter(Boolean).join("\n\n");
   function saveReflectionRecord(context, reflection) {
     const operation = reflectionSaveChain.catch(() => void 0).then(async () => {
       const area = webext.storage?.local ?? getStorageArea(false);
-      if (!area) throw new Error("storage.local is unavailable");
-      const store = await loadReflectionStore();
-      const existing = store[context.questionId];
-      store[context.questionId] = buildReflectionRecord({
+      const ipad = imagesInExtensionDb();
+      if (!area && !ipad) throw new Error("storage.local is unavailable");
+      const store = await loadReflectionStore().catch(() => ({}));
+      const existing = ipad ? await loadReflectionRecord(context.questionId) ?? void 0 : store[context.questionId];
+      const record = buildReflectionRecord({
         questionId: context.questionId,
         url: context.url,
         reflection,
@@ -4580,9 +4762,18 @@ ${expl}`].filter(Boolean).join("\n\n");
         snapshot: context.snapshot,
         existing
       });
-      await storageSet(area, {
-        [QB_REFLECTION_STORAGE_KEY]: pruneReflectionStore(store)
-      });
+      store[context.questionId] = record;
+      if (ipad) {
+        await withStepTimeout(pageRecordPut(context.questionId, record), 5e3, "\u632F\u308A\u8FD4\u308A\u306E\u4FDD\u5B58");
+        void relayRecord(record);
+        if (area) {
+          void withStepTimeout(storageSet(area, { [QB_REFLECTION_STORAGE_KEY]: pruneReflectionStore(store) }), 5e3, "storage.local").catch(() => void 0);
+        }
+      } else {
+        await storageSet(area, {
+          [QB_REFLECTION_STORAGE_KEY]: pruneReflectionStore(store)
+        });
+      }
       console.log("[QB_SUPPORT][reflection] saved", {
         questionId: context.questionId,
         questionCode: context.info?.id ?? context.snapshot?.id ?? null,
@@ -5422,6 +5613,7 @@ ${serializeReflectionList(nested, depth + 1)}`;
     };
     if (inDb) {
       await pageImagesPut(storageKey, imageName, record);
+      void relayImage(context.questionId, record);
     } else {
       await storageSet(area, {
         [storageKey]: {
@@ -5751,12 +5943,12 @@ ${serializeReflectionList(nested, depth + 1)}`;
       }
     };
     const attachFiles = (files, range = getReflectionEditorSelectionRange(editor)) => {
-      const all = Array.from(files ?? []);
-      const imageFiles = all.filter((file) => file.type.startsWith("image/") || !file.type);
+      const all2 = Array.from(files ?? []);
+      const imageFiles = all2.filter((file) => file.type.startsWith("image/") || !file.type);
       if (!imageFiles.length) {
-        if (all.length) {
+        if (all2.length) {
           setStatus2("\u753B\u50CF\u6DFB\u4ED8\u5931\u6557", true);
-          showReflectionNotice(`\u753B\u50CF\u3068\u3057\u3066\u8AAD\u3081\u306A\u3044\u30D5\u30A1\u30A4\u30EB\u3067\u3059\uFF08${all.map((file) => file.type || "\u7A2E\u985E\u4E0D\u660E").join(", ")}\uFF09`, true);
+          showReflectionNotice(`\u753B\u50CF\u3068\u3057\u3066\u8AAD\u3081\u306A\u3044\u30D5\u30A1\u30A4\u30EB\u3067\u3059\uFF08${all2.map((file) => file.type || "\u7A2E\u985E\u4E0D\u660E").join(", ")}\uFF09`, true);
         }
         return Promise.resolve();
       }
@@ -5931,6 +6123,9 @@ ${serializeReflectionList(nested, depth + 1)}`;
       if (current) removeReflectionPanel("replace-stale-panel");
       const container = buildReflectionPanel(liveContext, saved, savedImages);
       livePlacement.parent.insertBefore(container, livePlacement.before);
+      if (imagesInExtensionDb()) window.setTimeout(() => void backfillToMini().catch(() => {
+        backfillStarted = false;
+      }), 8e3);
       console.log("[QB_SUPPORT][reflection] rendered", {
         reason,
         questionId: context.questionId,
