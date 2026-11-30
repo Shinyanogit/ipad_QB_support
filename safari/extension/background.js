@@ -3,53 +3,6 @@
   // src/lib/webext.ts
   var globalApi = globalThis;
   var webext = globalApi.browser ?? globalApi.chrome ?? {};
-  function promisify(runner) {
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const callback = (value) => {
-        if (settled) return;
-        settled = true;
-        const error = webext.runtime?.lastError;
-        if (error?.message) {
-          reject(new Error(error.message));
-          return;
-        }
-        resolve(value);
-      };
-      try {
-        const result = runner(callback);
-        if (result && typeof result.then === "function") {
-          result.then((value) => {
-            if (settled) return;
-            settled = true;
-            resolve(value);
-          }).catch((error) => {
-            if (settled) return;
-            settled = true;
-            reject(error);
-          });
-        }
-      } catch (error) {
-        if (settled) return;
-        settled = true;
-        reject(error);
-      }
-    });
-  }
-  function storageGet(area, key) {
-    if (area.get.length <= 1) {
-      try {
-        const result = area.get(key);
-        if (result && typeof result.then === "function") {
-          return result;
-        }
-        return Promise.resolve(result);
-      } catch (error) {
-        return Promise.reject(error);
-      }
-    }
-    return promisify((callback) => area.get(key, callback));
-  }
 
   // src/core/reflection.ts
   var QB_REFLECTION_IMAGE_STORAGE_PREFIX = "qb_support_reflection_images_v1:";
@@ -57,7 +10,6 @@
   // src/lib/imageDb.ts
   var DB_NAME = "qb_support_reflection_images";
   var STORE = "questions";
-  var MIGRATED_FLAG = "qb_support_images_idb_migrated_v1";
   var dbPromise = null;
   function openDb() {
     dbPromise || (dbPromise = new Promise((resolve, reject) => {
@@ -91,73 +43,33 @@
       tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
     });
   }
-  function storageSetFlag() {
-    const area = webext.storage?.local;
-    if (!area) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      try {
-        const result = area.set({ [MIGRATED_FLAG]: true }, () => resolve());
-        if (result && typeof result.then === "function") result.then(resolve, reject);
-      } catch (error) {
-        reject(error);
-      }
-    });
-  }
   var chain = Promise.resolve();
   function serial(task) {
     const next = chain.then(task, task);
     chain = next.catch(() => void 0);
     return next;
   }
-  var migrated = null;
-  function migrateImagesOnce() {
-    migrated || (migrated = serial(async () => {
-      const area = webext.storage?.local;
-      if (!area) return;
-      const flag = await storageGet(area, MIGRATED_FLAG);
-      if (flag?.[MIGRATED_FLAG] === true) return;
-      const all = await storageGet(area, null);
-      const moved = [];
-      for (const [key, value] of Object.entries(all || {})) {
-        if (!key.startsWith(QB_REFLECTION_IMAGE_STORAGE_PREFIX) || !value || typeof value !== "object") continue;
-        const existing = await idbGet(key) || {};
-        await idbPut(key, { ...value, ...existing });
-        const check = await idbGet(key);
-        if (check && Object.keys(value).every((name) => name in check)) moved.push(key);
-      }
-      if (moved.length === Object.keys(all || {}).filter((key) => key.startsWith(QB_REFLECTION_IMAGE_STORAGE_PREFIX)).length) {
-        await storageSetFlag();
-      }
-      console.log("[QB_SUPPORT][images] copied to IndexedDB", { count: moved.length });
-    }).catch((error) => {
-      migrated = null;
-      console.warn("[QB_SUPPORT][images] migration failed", error?.name || error);
-    }));
-    return migrated;
-  }
   function validKey(key) {
     return typeof key === "string" && key.startsWith(QB_REFLECTION_IMAGE_STORAGE_PREFIX) && key.length < 400;
   }
   async function getImageStore(key) {
     if (!validKey(key)) throw new Error("invalid image key");
-    await migrateImagesOnce();
     return await idbGet(key) || {};
   }
   function putImage(key, imageName, record) {
     if (!validKey(key) || typeof imageName !== "string" || !imageName || !record || typeof record !== "object") {
       return Promise.reject(new Error("invalid image record"));
     }
-    return migrateImagesOnce().then(() => serial(async () => {
+    return serial(async () => {
       const store = await idbGet(key) || {};
       store[imageName] = record;
       await idbPut(key, store);
       return await idbGet(key) || {};
-    }));
+    });
   }
 
   // src/background.ts
   var IMAGES_IN_DB = !(webext.runtime?.getManifest?.()?.permissions || []).includes("unlimitedStorage");
-  if (IMAGES_IN_DB) void migrateImagesOnce();
   var AUTH_LOG_PREFIX = "[QB_SUPPORT][auth-bg]";
   var AUTH_METHOD_TIMEOUT_MS = 8e3;
   var AUTH_INTERACTIVE_TIMEOUT_MS = 3e4;
