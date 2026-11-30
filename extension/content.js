@@ -4637,7 +4637,7 @@ ${expl}`].filter(Boolean).join("\n\n");
     const old = await legacy();
     let page = {}, pageOk = true;
     try {
-      page = normalizeReflectionImageStore(await pageImagesGet(storageKey));
+      page = normalizeReflectionImageStore(await withStepTimeout(pageImagesGet(storageKey), 3e3, "\u753B\u50CF\u306E\u8AAD\u307F\u51FA\u3057"));
     } catch (error) {
       pageOk = false;
       console.warn("[QB_SUPPORT][reflection] page image store unavailable", error?.message);
@@ -5306,14 +5306,24 @@ ${serializeReflectionList(nested, depth + 1)}`;
       reader.readAsDataURL(file);
     });
   }
+  function withStepTimeout(promise, ms, step) {
+    let timer = 0;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = window.setTimeout(() => reject(new Error(`${step}\u304C${Math.round(ms / 1e3)}\u79D2\u4EE5\u5185\u306B\u7D42\u308F\u308A\u307E\u305B\u3093\u3067\u3057\u305F`)), ms);
+      })
+    ]).finally(() => window.clearTimeout(timer));
+  }
+  var REFLECTION_IMAGE_MAX_SIDE = 2400;
   async function imageFileToPngDataUrl(file) {
-    if (!file.type.startsWith("image/")) {
+    if (file.type && !file.type.startsWith("image/")) {
       throw new Error("\u753B\u50CF\u30D5\u30A1\u30A4\u30EB\u3067\u306F\u3042\u308A\u307E\u305B\u3093");
     }
     if (file.size > REFLECTION_IMAGE_MAX_BYTES) {
       throw new Error("\u753B\u50CF\u304C\u5927\u304D\u3059\u304E\u307E\u3059\uFF08\u4E0A\u965012MB\uFF09");
     }
-    if (file.type === "image/png") {
+    if (file.type === "image/png" && file.size <= 3 * 1024 * 1024) {
       const dataUrl = await readFileAsDataUrl(file);
       if (dataUrl.startsWith("data:image/png;base64,")) return dataUrl;
     }
@@ -5325,16 +5335,20 @@ ${serializeReflectionList(nested, depth + 1)}`;
         element.onerror = () => reject(new Error("\u753B\u50CF\u3092\u30C7\u30B3\u30FC\u30C9\u3067\u304D\u307E\u305B\u3093\u3067\u3057\u305F"));
         element.src = objectUrl;
       });
-      const width = image.naturalWidth || image.width;
-      const height = image.naturalHeight || image.height;
-      if (!width || !height) throw new Error("\u753B\u50CF\u306E\u30B5\u30A4\u30BA\u304C\u4E0D\u6B63\u3067\u3059");
+      const naturalWidth = image.naturalWidth || image.width;
+      const naturalHeight = image.naturalHeight || image.height;
+      if (!naturalWidth || !naturalHeight) throw new Error("\u753B\u50CF\u306E\u30B5\u30A4\u30BA\u304C\u4E0D\u6B63\u3067\u3059");
+      const scale = Math.min(1, REFLECTION_IMAGE_MAX_SIDE / Math.max(naturalWidth, naturalHeight));
+      const width = Math.max(1, Math.round(naturalWidth * scale));
+      const height = Math.max(1, Math.round(naturalHeight * scale));
       const canvas = document.createElement("canvas");
       canvas.width = width;
       canvas.height = height;
       const context = canvas.getContext("2d");
       if (!context) throw new Error("PNG\u5909\u63DB\u3092\u5229\u7528\u3067\u304D\u307E\u305B\u3093");
-      context.drawImage(image, 0, 0);
+      context.drawImage(image, 0, 0, width, height);
       const dataUrl = canvas.toDataURL("image/png");
+      if (!dataUrl.startsWith("data:image/png;base64,") || dataUrl.length < 100) throw new Error("PNG\u5909\u63DB\u306B\u5931\u6557\u3057\u307E\u3057\u305F");
       const byteLength = pngDataUrlToBytes(dataUrl).byteLength;
       if (byteLength > REFLECTION_IMAGE_MAX_BYTES) {
         throw new Error("PNG\u5909\u63DB\u5F8C\u306E\u753B\u50CF\u304C\u5927\u304D\u3059\u304E\u307E\u3059\uFF08\u4E0A\u965012MB\uFF09");
@@ -5672,14 +5686,19 @@ ${serializeReflectionList(nested, depth + 1)}`;
       const insertedNodes = [];
       setStatus2("\u753B\u50CF\u4FDD\u5B58\u4E2D...");
       try {
-        await flushNow();
+        setStatus2("\u753B\u50CF\u4FDD\u5B58\u4E2D...\uFF08\u672C\u6587\u3092\u4FDD\u5B58\uFF09");
+        await withStepTimeout(flushNow(), 6e3, "\u672C\u6587\u306E\u4FDD\u5B58").catch((error) => {
+          console.warn("[QB_SUPPORT][reflection] text flush before image failed", error?.message);
+        });
         for (const file of imageFiles) {
           const liveBeforeSave = getReflectionContext();
           if (!container.isConnected || !liveBeforeSave || liveBeforeSave.questionId !== context.questionId) {
             throw new Error("\u753B\u50CF\u4FDD\u5B58\u524D\u306B\u554F\u984C\u304C\u5207\u308A\u66FF\u308F\u308A\u307E\u3057\u305F");
           }
-          const imageDataUrl = await imageFileToPngDataUrl(file);
-          const image = await saveReflectionImage(context, imageDataUrl);
+          setStatus2("\u753B\u50CF\u4FDD\u5B58\u4E2D...\uFF08\u753B\u50CF\u3092\u5909\u63DB\uFF09");
+          const imageDataUrl = await withStepTimeout(imageFileToPngDataUrl(file), 2e4, "\u753B\u50CF\u306E\u5909\u63DB");
+          setStatus2("\u753B\u50CF\u4FDD\u5B58\u4E2D...\uFF08\u4FDD\u5B58\uFF09");
+          const image = await withStepTimeout(saveReflectionImage(context, imageDataUrl), 2e4, "\u753B\u50CF\u306E\u4FDD\u5B58");
           const liveBeforeInsert = getReflectionContext();
           if (!container.isConnected || !liveBeforeInsert || liveBeforeInsert.questionId !== context.questionId) {
             const marker2 = normalizeReflectionImageMarker(image.imageName);
@@ -5713,7 +5732,10 @@ ${serializeReflectionList(nested, depth + 1)}`;
             sha256: image.sha256
           });
         }
-        await flushNow();
+        setStatus2("\u753B\u50CF\u4FDD\u5B58\u4E2D...\uFF08\u672C\u6587\u306B\u5370\u3092\u4FDD\u5B58\uFF09");
+        await withStepTimeout(flushNow(), 6e3, "\u672C\u6587\u306E\u4FDD\u5B58").catch((error) => {
+          showReflectionNotice(`\u753B\u50CF\u306F\u4FDD\u5B58\u3057\u307E\u3057\u305F\u304C\u3001\u672C\u6587\u306E\u4FDD\u5B58\u306B\u5931\u6557\u3057\u307E\u3057\u305F: ${error?.message || error}`, true);
+        });
         setStatus2("\u753B\u50CF\u3092\u6DFB\u4ED8\u3057\u307E\u3057\u305F");
       } catch (error) {
         insertedNodes.forEach((node) => node.remove());
@@ -5729,10 +5751,15 @@ ${serializeReflectionList(nested, depth + 1)}`;
       }
     };
     const attachFiles = (files, range = getReflectionEditorSelectionRange(editor)) => {
-      const imageFiles = Array.from(files ?? []).filter(
-        (file) => file.type.startsWith("image/")
-      );
-      if (!imageFiles.length) return Promise.resolve();
+      const all = Array.from(files ?? []);
+      const imageFiles = all.filter((file) => file.type.startsWith("image/") || !file.type);
+      if (!imageFiles.length) {
+        if (all.length) {
+          setStatus2("\u753B\u50CF\u6DFB\u4ED8\u5931\u6557", true);
+          showReflectionNotice(`\u753B\u50CF\u3068\u3057\u3066\u8AAD\u3081\u306A\u3044\u30D5\u30A1\u30A4\u30EB\u3067\u3059\uFF08${all.map((file) => file.type || "\u7A2E\u985E\u4E0D\u660E").join(", ")}\uFF09`, true);
+        }
+        return Promise.resolve();
+      }
       pendingAttachmentCount += 1;
       attachButton.disabled = true;
       attachmentChain = attachmentChain.catch(() => void 0).then(() => runAttachFiles(imageFiles, range)).finally(() => {

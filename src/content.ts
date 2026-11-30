@@ -4131,7 +4131,7 @@ async function loadReflectionImageStore(
   const old = await legacy();
   let page: QBReflectionImageStore = {}, pageOk = true;
   try {
-    page = normalizeReflectionImageStore(await pageImagesGet(storageKey));
+    page = normalizeReflectionImageStore(await withStepTimeout(pageImagesGet(storageKey), 3000, "画像の読み出し"));
   } catch (error) {
     pageOk = false;
     console.warn("[QB_SUPPORT][reflection] page image store unavailable", (error as Error)?.message);
@@ -5060,14 +5060,29 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+// Every attachment step ends, with its name in the message when it does not (0.1.34).
+function withStepTimeout<T>(promise: Promise<T>, ms: number, step: string): Promise<T> {
+  let timer = 0;
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) => {
+      timer = window.setTimeout(() => reject(new Error(`${step}が${Math.round(ms / 1000)}秒以内に終わりませんでした`)), ms);
+    }),
+  ]).finally(() => window.clearTimeout(timer));
+}
+
+// Photos are shrunk to this long side before saving: iPad Safari can fail on very large canvases.
+const REFLECTION_IMAGE_MAX_SIDE = 2400;
+
 async function imageFileToPngDataUrl(file: File): Promise<string> {
-  if (!file.type.startsWith("image/")) {
+  if (file.type && !file.type.startsWith("image/")) {
     throw new Error("画像ファイルではありません");
   }
   if (file.size > REFLECTION_IMAGE_MAX_BYTES) {
     throw new Error("画像が大きすぎます（上限12MB）");
   }
-  if (file.type === "image/png") {
+  // A small PNG is kept as is; a large one goes through the canvas to be shrunk.
+  if (file.type === "image/png" && file.size <= 3 * 1024 * 1024) {
     const dataUrl = await readFileAsDataUrl(file);
     if (dataUrl.startsWith("data:image/png;base64,")) return dataUrl;
   }
@@ -5080,16 +5095,20 @@ async function imageFileToPngDataUrl(file: File): Promise<string> {
       element.onerror = () => reject(new Error("画像をデコードできませんでした"));
       element.src = objectUrl;
     });
-    const width = image.naturalWidth || image.width;
-    const height = image.naturalHeight || image.height;
-    if (!width || !height) throw new Error("画像のサイズが不正です");
+    const naturalWidth = image.naturalWidth || image.width;
+    const naturalHeight = image.naturalHeight || image.height;
+    if (!naturalWidth || !naturalHeight) throw new Error("画像のサイズが不正です");
+    const scale = Math.min(1, REFLECTION_IMAGE_MAX_SIDE / Math.max(naturalWidth, naturalHeight));
+    const width = Math.max(1, Math.round(naturalWidth * scale));
+    const height = Math.max(1, Math.round(naturalHeight * scale));
     const canvas = document.createElement("canvas");
     canvas.width = width;
     canvas.height = height;
     const context = canvas.getContext("2d");
     if (!context) throw new Error("PNG変換を利用できません");
-    context.drawImage(image, 0, 0);
+    context.drawImage(image, 0, 0, width, height);
     const dataUrl = canvas.toDataURL("image/png");
+    if (!dataUrl.startsWith("data:image/png;base64,") || dataUrl.length < 100) throw new Error("PNG変換に失敗しました");
     const byteLength = pngDataUrlToBytes(dataUrl).byteLength;
     if (byteLength > REFLECTION_IMAGE_MAX_BYTES) {
       throw new Error("PNG変換後の画像が大きすぎます（上限12MB）");
@@ -5513,7 +5532,12 @@ function buildReflectionPanel(
     const insertedNodes: HTMLElement[] = [];
     setStatus("画像保存中...");
     try {
-      await flushNow();
+      // Saving the text first must not hold the image back: on the iPad storage.local can be full or stalled
+      // (2026-11-30: the attachment waited here with no message at all).
+      setStatus("画像保存中...（本文を保存）");
+      await withStepTimeout(flushNow(), 6000, "本文の保存").catch((error) => {
+        console.warn("[QB_SUPPORT][reflection] text flush before image failed", (error as Error)?.message);
+      });
       for (const file of imageFiles) {
         const liveBeforeSave = getReflectionContext();
         if (
@@ -5523,8 +5547,10 @@ function buildReflectionPanel(
         ) {
           throw new Error("画像保存前に問題が切り替わりました");
         }
-        const imageDataUrl = await imageFileToPngDataUrl(file);
-        const image = await saveReflectionImage(context, imageDataUrl);
+        setStatus("画像保存中...（画像を変換）");
+        const imageDataUrl = await withStepTimeout(imageFileToPngDataUrl(file), 20000, "画像の変換");
+        setStatus("画像保存中...（保存）");
+        const image = await withStepTimeout(saveReflectionImage(context, imageDataUrl), 20000, "画像の保存");
 
         const liveBeforeInsert = getReflectionContext();
         if (
@@ -5566,7 +5592,11 @@ function buildReflectionPanel(
           sha256: image.sha256,
         });
       }
-      await flushNow();
+      setStatus("画像保存中...（本文に印を保存）");
+      await withStepTimeout(flushNow(), 6000, "本文の保存").catch((error) => {
+        // The image itself is saved; only the marker in the text could not be written yet.
+        showReflectionNotice(`画像は保存しましたが、本文の保存に失敗しました: ${(error as Error)?.message || error}`, true);
+      });
       setStatus("画像を添付しました");
     } catch (error) {
       insertedNodes.forEach((node) => node.remove());
@@ -5586,10 +5616,17 @@ function buildReflectionPanel(
     files: File[] | FileList | null,
     range = getReflectionEditorSelectionRange(editor)
   ): Promise<void> => {
-    const imageFiles = Array.from(files ?? []).filter((file) =>
-      file.type.startsWith("image/")
-    );
-    if (!imageFiles.length) return Promise.resolve();
+    // iPad Safari can hand over a picked or pasted image with an empty type: try it as an image; anything else
+    // says why instead of doing nothing (2026-11-30: 「エラーすら出ない」).
+    const all = Array.from(files ?? []);
+    const imageFiles = all.filter((file) => file.type.startsWith("image/") || !file.type);
+    if (!imageFiles.length) {
+      if (all.length) {
+        setStatus("画像添付失敗", true);
+        showReflectionNotice(`画像として読めないファイルです（${all.map((file) => file.type || "種類不明").join(", ")}）`, true);
+      }
+      return Promise.resolve();
+    }
     pendingAttachmentCount += 1;
     attachButton.disabled = true;
     attachmentChain = attachmentChain

@@ -153,6 +153,7 @@
 - 将来: UWorld 版（`プログラミング/USMLE_support`）にも同じ流れを展開（単元区分はUW仕様）。
 
 ## Next
+- [x] 0.1.34（同日）: 0.1.33 でも添付できず、エラーも出ない（本人）。添付は画像の前に本文を storage.local へ保存していて、満杯や停止でそこで止まると、後の添付もその後ろで待ち続ける。本文の保存は6秒で見切って画像の保存へ進み、変換・保存・読み出しの各段階に上限を付けて、止まった段階の名前を出す。写真は長辺 2400px に縮める（3MB を超える PNG も）。種類が空のファイルも画像として試し、画像でなければ理由を出す。
 - [x] 0.1.33（同日）: 0.1.32 でも「拡張の画像保存先が応答しません」（本人）。background とのやり取りをやめ、iPad では content script から直接 IndexedDB（QB のページの origin、画像はもともとそのページに表示される）に書く（`src/lib/pageImageDb.ts`、読み・足し・書きを1つの transaction で）。欄は storage.local、旧 background の DB（1.5秒だけ尋ねる）、ページの DB を合わせて出す。確かめ: `npx esbuild src/lib/pageImageDb.ts --bundle --format=iife --global-name=PageImg --outfile=tests/_pageimg.js` の後 `tests/page_image_db_dom_test.html`。
 - [x] 0.1.32（同日）: 0.1.31 で iPad の画像添付が失敗するようになった（本人）。storage.local が満杯のまま「写し終えた」印を書けず、要求のたびに全画像を写し直して10秒を超えていた。写し替えをやめ、新しい画像だけを IndexedDB に書く（欄は storage.local と IndexedDB の両方を読んで合わせる）。
 - [x] 0.1.31（同日）: 0.1.29 と 0.1.30 は IndexedDB へ写した後に storage.local の画像を消していた。iPad の拡張の IndexedDB が入れ直しをまたいで残るかは未確認なので、消さない形に戻した（写すだけ）。欄の下に「画像: 新しい保存先 n枚・元の保存先 n枚」（応答しない時はその旨）を出し、画面で状態が分かるようにした。
