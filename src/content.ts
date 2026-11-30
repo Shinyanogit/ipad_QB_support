@@ -4091,12 +4091,29 @@ function normalizeReflectionImageStore(value: unknown): QBReflectionImageStore {
   return store;
 }
 
+// The iPad (Safari) build keeps images in the background's IndexedDB: Safari caps storage.local and the
+// owner hit "Exceeded storage quota" (2026-11-30). The Chrome build, which the Anki pipeline reads, is unchanged.
+function imagesInExtensionDb(): boolean {
+  return !((getManifest()?.permissions as string[] | undefined) || []).includes("unlimitedStorage");
+}
+
+async function imageStoreMessage(message: Record<string, unknown>): Promise<QBReflectionImageStore> {
+  let timer = 0;
+  const response = await Promise.race([
+    sendRuntimeMessage<{ ok?: boolean; store?: unknown; error?: string }>(message),
+    new Promise<undefined>((resolve) => { timer = window.setTimeout(() => resolve(undefined), 10000); }),
+  ]).finally(() => window.clearTimeout(timer));
+  if (!response?.ok) throw new Error(response?.error || "拡張の画像保存先が応答しません");
+  return normalizeReflectionImageStore(response.store);
+}
+
 async function loadReflectionImageStore(
   questionId: string
 ): Promise<QBReflectionImageStore> {
+  const storageKey = getReflectionImageStorageKey(questionId);
+  if (imagesInExtensionDb()) return imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey });
   const area = webext.storage?.local ?? getStorageArea(false);
   if (!area) return {};
-  const storageKey = getReflectionImageStorageKey(questionId);
   const stored = await storageGet(area, storageKey);
   return normalizeReflectionImageStore(stored?.[storageKey]);
 }
@@ -5097,8 +5114,9 @@ async function saveReflectionImage(
   context: ReflectionContext,
   imageDataUrl: string
 ): Promise<QBReflectionImageRecord> {
+  const inDb = imagesInExtensionDb();
   const area = webext.storage?.local ?? getStorageArea(false);
-  if (!area) throw new Error("storage.localを利用できません");
+  if (!inDb && !area) throw new Error("storage.localを利用できません");
   const bytes = pngDataUrlToBytes(imageDataUrl);
   if (bytes.byteLength > REFLECTION_IMAGE_MAX_BYTES) {
     throw new Error("画像が大きすぎます（上限12MB）");
@@ -5135,12 +5153,16 @@ async function saveReflectionImage(
     sha256,
     createdAt: new Date().toISOString(),
   };
-  await storageSet(area, {
-    [storageKey]: {
-      ...store,
-      [imageName]: record,
-    },
-  });
+  if (inDb) {
+    await imageStoreMessage({ type: "QB_IMAGE_STORE_PUT", key: storageKey, imageName, record });
+  } else {
+    await storageSet(area!, {
+      [storageKey]: {
+        ...store,
+        [imageName]: record,
+      },
+    });
+  }
 
   const verified = await loadReflectionImageStore(context.questionId);
   if (

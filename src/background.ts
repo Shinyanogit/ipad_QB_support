@@ -1,4 +1,9 @@
 import { webext } from "./lib/webext";
+import { getImageStore, migrateImagesOnce, putImage } from "./lib/imageDb";
+
+// Safari (no unlimitedStorage) keeps reflection images in this extension's IndexedDB; Chrome keeps storage.local.
+const IMAGES_IN_DB = !((webext.runtime?.getManifest?.()?.permissions as string[] | undefined) || []).includes("unlimitedStorage");
+if (IMAGES_IN_DB) void migrateImagesOnce();
 
 type IdentityApi = NonNullable<typeof webext.identity>;
 
@@ -15,6 +20,20 @@ webext.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
     senderUrl: sender.url ?? null,
     tabId: sender.tab?.id ?? null,
   });
+  if (message.type === "QB_IMAGE_STORE_GET" || message.type === "QB_IMAGE_STORE_PUT") {
+    // Only this extension's own content scripts (the same id) may read or write the images.
+    if (!IMAGES_IN_DB || (sender.id && webext.runtime?.id && sender.id !== webext.runtime.id)) {
+      sendResponse({ ok: false, error: "image store unavailable" });
+      return;
+    }
+    const task = message.type === "QB_IMAGE_STORE_GET"
+      ? getImageStore(message.key)
+      : putImage(message.key, message.imageName, message.record);
+    task.then((store) => sendResponse({ ok: true, store }))
+      .catch((error: Error) => sendResponse({ ok: false, error: error?.message || "image store failed" }));
+    return true;
+  }
+
   if (message.type === "QB_CDP_CLICK") {
     if (!webext.debugger) {
       sendResponse({ ok: false, error: "Debugger API not available" });

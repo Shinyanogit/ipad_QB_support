@@ -1,0 +1,39 @@
+<!doctype html><meta charset="utf-8"><title>QB Support image store (IndexedDB) fixture</title>
+<pre id="result">RUNNING</pre>
+<script>
+(async () => {
+  const out = document.getElementById('result');
+  const assert = (v, m) => { if (!v) throw Error(m); };
+  try {
+    // Fresh database for each run.
+    await new Promise(r => { const q = indexedDB.deleteDatabase('qb_support_reflection_images'); q.onsuccess = q.onerror = q.onblocked = r; });
+    const png = 'data:image/png;base64,iVBORw0KGgo=';
+    const stored = {
+      'qb_support_reflection_images_v1:q1': { 'QB_118A1_reflection_1.png': { questionId: 'q1', imageName: 'QB_118A1_reflection_1.png', imageDataUrl: png, sha256: 'a' } },
+      'qb_support_reflection_records_v1': { keep: true },
+    };
+    let listener = null;
+    const area = {
+      get(key, cb) { const r = key == null ? { ...stored } : (key in stored ? { [key]: stored[key] } : {}); cb?.(r); return Promise.resolve(r); },
+      set(v, cb) { Object.assign(stored, v); cb?.(); return Promise.resolve(); },
+      remove(keys, cb) { for (const k of [].concat(keys)) delete stored[k]; cb?.(); return Promise.resolve(); },
+    };
+    window.chrome = { runtime: { id: 'ext', getManifest: () => ({ permissions: ['storage'] }), onMessage: { addListener: f => { listener = f; } }, onConnect: { addListener() {} } },
+      storage: { local: area } };
+    new Function(await (await fetch('../extension/background.js')).text())();
+    const send = message => new Promise(resolve => { const keep = listener(message, { id: 'ext', url: 'https://qb.medilink-study.com/quiz' }, resolve); if (keep !== true) resolve(undefined); });
+    const got = await send({ type: 'QB_IMAGE_STORE_GET', key: 'qb_support_reflection_images_v1:q1' });
+    assert(got?.ok && got.store['QB_118A1_reflection_1.png'], 'old image moved and readable: ' + JSON.stringify(got));
+    assert(!('qb_support_reflection_images_v1:q1' in stored) && stored.qb_support_reflection_records_v1, 'old key removed, other data kept');
+    assert(stored.qb_support_images_idb_migrated_v1 === true, 'migration flag');
+    const put = await send({ type: 'QB_IMAGE_STORE_PUT', key: 'qb_support_reflection_images_v1:q1', imageName: 'QB_118A1_reflection_2.png',
+      record: { questionId: 'q1', imageName: 'QB_118A1_reflection_2.png', imageDataUrl: png, sha256: 'b' } });
+    assert(put?.ok && Object.keys(put.store).length === 2, 'new image added beside the old one');
+    const bad = await send({ type: 'QB_IMAGE_STORE_GET', key: 'other_key' });
+    assert(bad && !bad.ok, 'only image keys');
+    const foreign = await new Promise(resolve => { const keep = listener({ type: 'QB_IMAGE_STORE_GET', key: 'qb_support_reflection_images_v1:q1' }, { id: 'someone-else' }, resolve); if (keep !== true) resolve(undefined); });
+    assert(foreign && !foreign.ok, 'another extension is refused');
+    out.textContent = 'PASS image store: migration from storage.local, add, key check, sender check';
+  } catch (error) { out.textContent = 'FAIL ' + error.stack; }
+})();
+</script>

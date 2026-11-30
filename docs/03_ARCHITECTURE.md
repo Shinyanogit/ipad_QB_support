@@ -56,6 +56,10 @@
   - `questionText` にQB公式解説が丸ごと入るため、カードの医学的正本はレコード内で完結する。
     抽出仕様を縮小するとカード生成が成立しなくなるので、記録項目は削らない。
 
+## 振り返り画像の置き場所（0.1.29）
+- Chrome: `storage.local` の `qb_support_reflection_images_v1:<questionId>`（`unlimitedStorage`）。Anki の取り出しはこれを読む。
+- Safari（iPad）: background の IndexedDB `qb_support_reflection_images`（object store `questions`、鍵は同じ文字列、値も同じ形）。ページは `QB_IMAGE_STORE_GET` / `QB_IMAGE_STORE_PUT` で頼み、10秒で見切る。判定は manifest に `unlimitedStorage` が無いこと。旧 storage.local の画像は起動時に一度だけ移し、旗 `qb_support_images_idb_migrated_v1` を立てる。
+
 ## Backend（Cloud Run）
 - エンドポイント: `/health`, `/auth/start`, `/auth/session`, `/auth/callback`, `/auth/me`, `/settings`, `/chat`, `/chat/stream`
 - `/chat` は `chat/completions`、`/chat/stream` は `responses` を使用

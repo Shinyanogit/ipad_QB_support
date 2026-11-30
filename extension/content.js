@@ -4559,10 +4559,25 @@ ${expl}`].filter(Boolean).join("\n\n");
     }
     return store;
   }
+  function imagesInExtensionDb() {
+    return !(getManifest()?.permissions || []).includes("unlimitedStorage");
+  }
+  async function imageStoreMessage(message) {
+    let timer = 0;
+    const response = await Promise.race([
+      sendRuntimeMessage(message),
+      new Promise((resolve) => {
+        timer = window.setTimeout(() => resolve(void 0), 1e4);
+      })
+    ]).finally(() => window.clearTimeout(timer));
+    if (!response?.ok) throw new Error(response?.error || "\u62E1\u5F35\u306E\u753B\u50CF\u4FDD\u5B58\u5148\u304C\u5FDC\u7B54\u3057\u307E\u305B\u3093");
+    return normalizeReflectionImageStore(response.store);
+  }
   async function loadReflectionImageStore(questionId) {
+    const storageKey = getReflectionImageStorageKey(questionId);
+    if (imagesInExtensionDb()) return imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey });
     const area = webext.storage?.local ?? getStorageArea(false);
     if (!area) return {};
-    const storageKey = getReflectionImageStorageKey(questionId);
     const stored = await storageGet(area, storageKey);
     return normalizeReflectionImageStore(stored?.[storageKey]);
   }
@@ -5286,8 +5301,9 @@ ${serializeReflectionList(nested, depth + 1)}`;
     return `QB_${safe || "question"}`;
   }
   async function saveReflectionImage(context, imageDataUrl) {
+    const inDb = imagesInExtensionDb();
     const area = webext.storage?.local ?? getStorageArea(false);
-    if (!area) throw new Error("storage.local\u3092\u5229\u7528\u3067\u304D\u307E\u305B\u3093");
+    if (!inDb && !area) throw new Error("storage.local\u3092\u5229\u7528\u3067\u304D\u307E\u305B\u3093");
     const bytes = pngDataUrlToBytes(imageDataUrl);
     if (bytes.byteLength > REFLECTION_IMAGE_MAX_BYTES) {
       throw new Error("\u753B\u50CF\u304C\u5927\u304D\u3059\u304E\u307E\u3059\uFF08\u4E0A\u965012MB\uFF09");
@@ -5321,12 +5337,16 @@ ${serializeReflectionList(nested, depth + 1)}`;
       sha256,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     };
-    await storageSet(area, {
-      [storageKey]: {
-        ...store,
-        [imageName]: record
-      }
-    });
+    if (inDb) {
+      await imageStoreMessage({ type: "QB_IMAGE_STORE_PUT", key: storageKey, imageName, record });
+    } else {
+      await storageSet(area, {
+        [storageKey]: {
+          ...store,
+          [imageName]: record
+        }
+      });
+    }
     const verified = await loadReflectionImageStore(context.questionId);
     if (verified[imageName]?.sha256 !== sha256 || verified[imageName]?.imageDataUrl !== imageDataUrl) {
       throw new Error("\u753B\u50CF\u306E\u4FDD\u5B58\u78BA\u8A8D\u306B\u5931\u6557\u3057\u307E\u3057\u305F");

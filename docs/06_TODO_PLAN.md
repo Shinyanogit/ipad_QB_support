@@ -153,6 +153,7 @@
 - 将来: UWorld 版（`プログラミング/USMLE_support`）にも同じ流れを展開（単元区分はUW仕様）。
 
 ## Next
+- [x] iPad で振り返りの画像添付が「Exceeded storage quota」で失敗（2026-11-30、本人の画面）。Safari は拡張の storage.local に上限があり、`unlimitedStorage` も効かない（Chrome 版だけが持っている）。0.1.29: Safari 版だけ、振り返りの画像を background の IndexedDB（拡張自身の origin、QB のページからは読めない）に置く。今 storage.local にある画像は background が起動時に一度だけ移し、読み返せたものだけ storage.local から消す（文章の振り返りの空きが戻る）。Chrome 版は storage.local のまま（Anki の取り出しが読むので変えない）。`tests/image_db_dom_test.html`（移し替え、追加、鍵と送り手の確認）。iPad の振り返りは今も Anki の取り出しの対象外（取り出しは Mac のブラウザの保存領域を読む）。
 - [x] UW Support 1.7.15 と同居するための除外（2026-11-27、0.1.28、ブランチ `feat/qb-uw-parity`）: UW Support が QB でも解答後に肢ごとの出典（索引）と正誤の演出を出すようになったので、`src/core/qbCopy.ts` の自前UI一覧に足した。コピーの文面は変わらない（`npm test` 通過）。経緯は `../../USMLE_support/docs/TODO_PLAN.md` の 2026-11-27 の項。2026-11-27 夜に本人の了承で main へ取り込み、push、mini から devicectl で iPad へ入れた（UW Support 1.7.15 と一緒）
 - [ ] `?`（Shift+/）でショートカットのチートシートを開く（2026-11-06、本人の要望）。UW Support と同じ形にそろえる。内容と条件は `../../USMLE_support/docs/TODO_PLAN.md` の中期タスク
 - **保存済み振り返りのVault出力/helper API（優先度上げ・2026-08-19）**。storage.local は
