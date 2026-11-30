@@ -4562,12 +4562,12 @@ ${expl}`].filter(Boolean).join("\n\n");
   function imagesInExtensionDb() {
     return !(getManifest()?.permissions || []).includes("unlimitedStorage");
   }
-  async function imageStoreMessage(message) {
+  async function imageStoreMessage(message, timeoutMs = 1e4) {
     let timer = 0;
     const response = await Promise.race([
-      sendRuntimeMessage(message),
+      sendRuntimeMessage(message).catch(() => void 0),
       new Promise((resolve) => {
-        timer = window.setTimeout(() => resolve(void 0), 1e4);
+        timer = window.setTimeout(() => resolve(void 0), timeoutMs);
       })
     ]).finally(() => window.clearTimeout(timer));
     if (!response?.ok) throw new Error(response?.error || "\u62E1\u5F35\u306E\u753B\u50CF\u4FDD\u5B58\u5148\u304C\u5FDC\u7B54\u3057\u307E\u305B\u3093");
@@ -4575,11 +4575,24 @@ ${expl}`].filter(Boolean).join("\n\n");
   }
   async function loadReflectionImageStore(questionId) {
     const storageKey = getReflectionImageStorageKey(questionId);
-    if (imagesInExtensionDb()) return imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey });
     const area = webext.storage?.local ?? getStorageArea(false);
-    if (!area) return {};
-    const stored = await storageGet(area, storageKey);
-    return normalizeReflectionImageStore(stored?.[storageKey]);
+    const legacy = async () => {
+      if (!area) return {};
+      try {
+        const stored = await storageGet(area, storageKey);
+        return normalizeReflectionImageStore(stored?.[storageKey]);
+      } catch {
+        return {};
+      }
+    };
+    if (!imagesInExtensionDb()) return legacy();
+    try {
+      const [db, old] = await Promise.all([imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 5e3), legacy()]);
+      return { ...old, ...db };
+    } catch (error) {
+      console.warn("[QB_SUPPORT][reflection] image store unavailable", error?.message);
+      return legacy();
+    }
   }
   function getReflectionImageName(marker) {
     const match = String(marker || "").match(

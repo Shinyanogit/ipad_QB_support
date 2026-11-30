@@ -4097,11 +4097,11 @@ function imagesInExtensionDb(): boolean {
   return !((getManifest()?.permissions as string[] | undefined) || []).includes("unlimitedStorage");
 }
 
-async function imageStoreMessage(message: Record<string, unknown>): Promise<QBReflectionImageStore> {
+async function imageStoreMessage(message: Record<string, unknown>, timeoutMs = 10000): Promise<QBReflectionImageStore> {
   let timer = 0;
   const response = await Promise.race([
-    sendRuntimeMessage<{ ok?: boolean; store?: unknown; error?: string }>(message),
-    new Promise<undefined>((resolve) => { timer = window.setTimeout(() => resolve(undefined), 10000); }),
+    sendRuntimeMessage<{ ok?: boolean; store?: unknown; error?: string }>(message).catch(() => undefined),
+    new Promise<undefined>((resolve) => { timer = window.setTimeout(() => resolve(undefined), timeoutMs); }),
   ]).finally(() => window.clearTimeout(timer));
   if (!response?.ok) throw new Error(response?.error || "拡張の画像保存先が応答しません");
   return normalizeReflectionImageStore(response.store);
@@ -4111,11 +4111,26 @@ async function loadReflectionImageStore(
   questionId: string
 ): Promise<QBReflectionImageStore> {
   const storageKey = getReflectionImageStorageKey(questionId);
-  if (imagesInExtensionDb()) return imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey });
   const area = webext.storage?.local ?? getStorageArea(false);
-  if (!area) return {};
-  const stored = await storageGet(area, storageKey);
-  return normalizeReflectionImageStore(stored?.[storageKey]);
+  const legacy = async () => {
+    if (!area) return {};
+    try {
+      const stored = await storageGet(area, storageKey);
+      return normalizeReflectionImageStore(stored?.[storageKey]);
+    } catch {
+      return {};
+    }
+  };
+  if (!imagesInExtensionDb()) return legacy();
+  // The reflection box must always appear: if the image store does not answer, show what storage.local still
+  // holds (images not moved yet) and let the text load (2026-11-30: the box vanished when this threw).
+  try {
+    const [db, old] = await Promise.all([imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 5000), legacy()]);
+    return { ...old, ...db };
+  } catch (error) {
+    console.warn("[QB_SUPPORT][reflection] image store unavailable", (error as Error)?.message);
+    return legacy();
+  }
 }
 
 function getReflectionImageName(marker: string): string {
