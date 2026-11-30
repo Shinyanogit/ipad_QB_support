@@ -91,18 +91,6 @@
       tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
     });
   }
-  function storageRemove(keys) {
-    const area = webext.storage?.local;
-    if (!area) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      try {
-        const result = area.remove(keys, () => resolve());
-        if (result && typeof result.then === "function") result.then(resolve, reject);
-      } catch (error) {
-        reject(error);
-      }
-    });
-  }
   function storageSetFlag() {
     const area = webext.storage?.local;
     if (!area) return Promise.resolve();
@@ -137,11 +125,10 @@
         const check = await idbGet(key);
         if (check && Object.keys(value).every((name) => name in check)) moved.push(key);
       }
-      if (moved.length) await storageRemove(moved);
       if (moved.length === Object.keys(all || {}).filter((key) => key.startsWith(QB_REFLECTION_IMAGE_STORAGE_PREFIX)).length) {
         await storageSetFlag();
       }
-      console.log("[QB_SUPPORT][images] moved to IndexedDB", { count: moved.length });
+      console.log("[QB_SUPPORT][images] copied to IndexedDB", { count: moved.length });
     }).catch((error) => {
       migrated = null;
       console.warn("[QB_SUPPORT][images] migration failed", error?.name || error);
