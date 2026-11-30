@@ -858,6 +858,53 @@ ${HINT}`;
 ${expl}`].filter(Boolean).join("\n\n");
   }
 
+  // src/lib/pageImageDb.ts
+  var DB_NAME = "qb_support_reflection_images";
+  var STORE = "questions";
+  var dbPromise = null;
+  function openDb() {
+    dbPromise || (dbPromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open(DB_NAME, 1);
+      request.onupgradeneeded = () => {
+        if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE);
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => {
+        dbPromise = null;
+        reject(request.error || new Error("IndexedDB open failed"));
+      };
+      request.onblocked = () => {
+        dbPromise = null;
+        reject(new Error("IndexedDB blocked"));
+      };
+    }));
+    return dbPromise;
+  }
+  async function pageImagesGet(key) {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const request = db.transaction(STORE, "readonly").objectStore(STORE).get(key);
+      request.onsuccess = () => resolve(request.result ?? {});
+      request.onerror = () => reject(request.error);
+    });
+  }
+  async function pageImagesPut(key, imageName, record) {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, "readwrite");
+      const store = tx.objectStore(STORE);
+      let merged = {};
+      const read = store.get(key);
+      read.onsuccess = () => {
+        merged = { ...read.result ?? {}, [imageName]: record };
+        store.put(merged, key);
+      };
+      tx.oncomplete = () => resolve(merged);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
+    });
+  }
+
   // src/core/moshiDom.ts
   var MOSHI_HOST = "moshi.medilink-study.com";
   var MOSHI_REVIEW_PATH = "/kokushi/review/answer";
@@ -4588,15 +4635,20 @@ ${expl}`].filter(Boolean).join("\n\n");
     };
     if (!imagesInExtensionDb()) return legacy();
     const old = await legacy();
+    let page = {}, pageOk = true;
     try {
-      const db = await imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 5e3);
-      lastImageSources = { db: Object.keys(db).length, old: Object.keys(old).length, dbAnswered: true };
-      return { ...old, ...db };
+      page = normalizeReflectionImageStore(await pageImagesGet(storageKey));
     } catch (error) {
-      console.warn("[QB_SUPPORT][reflection] image store unavailable", error?.message);
-      lastImageSources = { db: 0, old: Object.keys(old).length, dbAnswered: false };
-      return old;
+      pageOk = false;
+      console.warn("[QB_SUPPORT][reflection] page image store unavailable", error?.message);
     }
+    let background = {};
+    try {
+      background = await imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 1500);
+    } catch {
+    }
+    lastImageSources = { db: Object.keys(page).length + Object.keys(background).length, old: Object.keys(old).length, dbAnswered: pageOk };
+    return { ...old, ...background, ...page };
   }
   function getReflectionImageName(marker) {
     const match = String(marker || "").match(
@@ -5355,7 +5407,7 @@ ${serializeReflectionList(nested, depth + 1)}`;
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     if (inDb) {
-      await imageStoreMessage({ type: "QB_IMAGE_STORE_PUT", key: storageKey, imageName, record });
+      await pageImagesPut(storageKey, imageName, record);
     } else {
       await storageSet(area, {
         [storageKey]: {
