@@ -28,11 +28,21 @@ import {
   getReflectionImageStorageKey,
   getReflectionQuestionId,
   pruneReflectionStore,
+  QB_REFLECTION_IMAGE_STORAGE_PREFIX,
   QB_REFLECTION_PDF_ID,
   QB_REFLECTION_STORAGE_KEY,
 } from "./core/reflection";
 import { copyText, readCopyQuestion } from "./core/qbCopy";
-import { pageImagesGet, pageImagesPut } from "./lib/pageImageDb";
+import {
+  pageImagesGet,
+  pageImagesPut,
+  pageImageStoresAll,
+  pageRecordGet,
+  pageRecordPut,
+  pageRecordsAll,
+  relayMarkGet,
+  relayMarkPut,
+} from "./lib/pageImageDb";
 import {
   detectMoshiLegacyContamination,
   extractMoshiReflectionData,
@@ -3985,8 +3995,115 @@ async function loadReflectionStore(): Promise<QBReflectionStore> {
 async function loadReflectionRecord(
   questionId: string
 ): Promise<QBReflectionRecord | null> {
-  const store = await loadReflectionStore();
-  return store[questionId] ?? null;
+  const store = await loadReflectionStore().catch(() => ({} as QBReflectionStore));
+  const local = store[questionId] ?? null;
+  if (!imagesInExtensionDb()) return local;
+  // iPad: the page database holds what storage.local could not take; the newer of the two wins.
+  let page: QBReflectionRecord | undefined;
+  try {
+    page = await withStepTimeout(pageRecordGet<QBReflectionRecord>(questionId), 3000, "振り返りの読み出し");
+  } catch { /* storage.local alone. */ }
+  if (!page) return local;
+  if (!local) return page;
+  return String(page.updatedAt ?? "") >= String(local.updatedAt ?? "") ? page : local;
+}
+
+// ---- To the mini through UW Support (iPad, 0.1.35) ----
+// The mini keeps the iPad's reflections for the Anki export (the owner: iPad reflections are Anki material).
+// QB Support posts on the page; UW Support on the same page checks and sends them with its device token, and answers.
+let relaySeq = 0;
+const relayWaiters = new Map<string, (ack: { ok?: boolean; saved?: boolean; sha256?: string; code?: string }) => void>();
+window.addEventListener("message", (event) => {
+  const data = event.data as { type?: string; id?: string } | null;
+  if (event.source !== window || data?.type !== "uw-support:reflection-ack" || !data.id) return;
+  const waiter = relayWaiters.get(data.id);
+  if (waiter) { relayWaiters.delete(data.id); waiter(data as never); }
+});
+function relayToMini(type: string, payload: Record<string, unknown>, timeoutMs = 90000) {
+  const id = `qb${Date.now().toString(36)}${(relaySeq++).toString(36)}`;
+  return new Promise<{ ok?: boolean; saved?: boolean; sha256?: string; code?: string } | null>((resolve) => {
+    const timer = window.setTimeout(() => { relayWaiters.delete(id); resolve(null); }, timeoutMs);
+    relayWaiters.set(id, (ack) => { window.clearTimeout(timer); resolve(ack); });
+    window.postMessage({ type, v: 1, id, ...payload }, "/");
+  });
+}
+function relayAvailable(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const onPong = (event: MessageEvent) => {
+      if (event.source === window && (event.data as { type?: string })?.type === "uw-support:relay-pong") {
+        window.removeEventListener("message", onPong); window.clearTimeout(timer); resolve(true);
+      }
+    };
+    const timer = window.setTimeout(() => { window.removeEventListener("message", onPong); resolve(false); }, 2000);
+    window.addEventListener("message", onPong);
+    window.postMessage({ type: "qb-support:relay-ping" }, "/");
+  });
+}
+async function relayRecord(record: QBReflectionRecord, backfill = false): Promise<boolean> {
+  const ack = await relayToMini("qb-support:reflection", { questionId: record.questionId, record, backfill });
+  if (!ack?.ok) return false;
+  await relayMarkPut(`r:${record.questionId}`, String(record.updatedAt ?? "")).catch(() => undefined);
+  return true;
+}
+async function relayImage(questionId: string, image: QBReflectionImageRecord, backfill = false): Promise<boolean> {
+  if (!image.sha256 || !image.imageDataUrl) return false;
+  const ack = await relayToMini("qb-support:reflection-image", {
+    questionId, imageName: image.imageName, imageDataUrl: image.imageDataUrl, sha256: image.sha256, backfill,
+  });
+  if (!ack?.ok || (ack.sha256 && ack.sha256 !== image.sha256)) return false;
+  await relayMarkPut(`i:${questionId}|${image.imageName}`, image.sha256).catch(() => undefined);
+  return true;
+}
+// Everything the mini has not confirmed yet, a little at a time while a QB page is open (UW Support takes 120 a minute).
+let backfillStarted = false;
+async function backfillToMini(): Promise<void> {
+  if (backfillStarted || !imagesInExtensionDb()) return;
+  backfillStarted = true;
+  if (!(await relayAvailable())) { backfillStarted = false; return; }
+  const pause = () => new Promise((resolve) => window.setTimeout(resolve, 700));
+  const records = new Map<string, QBReflectionRecord>();
+  for (const record of Object.values(await loadReflectionStore().catch(() => ({} as QBReflectionStore)))) records.set(record.questionId, record);
+  for (const [questionId, record] of await pageRecordsAll<QBReflectionRecord>().catch(() => [])) {
+    const held = records.get(questionId);
+    if (!held || String(record.updatedAt ?? "") >= String(held.updatedAt ?? "")) records.set(questionId, record);
+  }
+  let sent = 0, failed = 0;
+  for (const record of records.values()) {
+    if ((await relayMarkGet(`r:${record.questionId}`).catch(() => undefined)) === String(record.updatedAt ?? "")) continue;
+    if (await relayRecord(record, true)) sent++; else failed++;
+    await pause();
+  }
+  const questions = new Set<string>([...records.keys(), ...(await pageImageStoresAll().catch(() => [])).map(([key]) => key.slice(QB_REFLECTION_IMAGE_STORAGE_PREFIX.length))]);
+  const area = webext.storage?.local ?? getStorageArea(false);
+  for (const questionId of questions) {
+    const images = await loadReflectionImageStore(questionId);
+    const legacyKey = getReflectionImageStorageKey(questionId);
+    let legacy: QBReflectionImageStore = {};
+    try { legacy = area ? normalizeReflectionImageStore((await storageGet(area, legacyKey))?.[legacyKey]) : {}; } catch { legacy = {}; }
+    const moved: string[] = [];
+    for (const image of Object.values(images)) {
+      let onMini = (await relayMarkGet(`i:${questionId}|${image.imageName}`).catch(() => undefined)) === image.sha256;
+      if (!onMini) {
+        onMini = await relayImage(questionId, image, true);
+        if (onMini) sent++; else failed++;
+        await pause();
+      }
+      // Once the mini holds it, an image still in the full storage.local moves to the page database (read back first).
+      if (onMini && legacy[image.imageName]?.sha256 === image.sha256) {
+        try {
+          await pageImagesPut(legacyKey, image.imageName, image);
+          const check = normalizeReflectionImageStore(await pageImagesGet(legacyKey));
+          if (check[image.imageName]?.sha256 === image.sha256 && check[image.imageName]?.imageDataUrl === image.imageDataUrl) moved.push(image.imageName);
+        } catch { /* Stays in storage.local. */ }
+      }
+    }
+    if (moved.length && area) {
+      const rest = Object.fromEntries(Object.entries(legacy).filter(([name]) => !moved.includes(name)));
+      await storageSet(area, { [legacyKey]: rest }).catch(() => undefined);
+    }
+  }
+  console.log("[QB_SUPPORT][relay] backfill done", { sent, failed });
+  if (failed) backfillStarted = false;
 }
 
 async function loadReflectionDataForContext(
@@ -4048,10 +4165,11 @@ function saveReflectionRecord(
     .catch(() => undefined)
     .then(async () => {
       const area = webext.storage?.local ?? getStorageArea(false);
-      if (!area) throw new Error("storage.local is unavailable");
-      const store = await loadReflectionStore();
-      const existing = store[context.questionId];
-      store[context.questionId] = buildReflectionRecord({
+      const ipad = imagesInExtensionDb();
+      if (!area && !ipad) throw new Error("storage.local is unavailable");
+      const store = await loadReflectionStore().catch(() => ({} as QBReflectionStore));
+      const existing = ipad ? (await loadReflectionRecord(context.questionId)) ?? undefined : store[context.questionId];
+      const record = buildReflectionRecord({
         questionId: context.questionId,
         url: context.url,
         reflection,
@@ -4059,9 +4177,20 @@ function saveReflectionRecord(
         snapshot: context.snapshot,
         existing,
       });
-      await storageSet(area, {
-        [QB_REFLECTION_STORAGE_KEY]: pruneReflectionStore(store),
-      });
+      store[context.questionId] = record;
+      if (ipad) {
+        // iPad (0.1.35): the page database first, then the mini; storage.local only as a best effort (it is full).
+        await withStepTimeout(pageRecordPut(context.questionId, record), 5000, "振り返りの保存");
+        void relayRecord(record);
+        if (area) {
+          void withStepTimeout(storageSet(area, { [QB_REFLECTION_STORAGE_KEY]: pruneReflectionStore(store) }), 5000, "storage.local")
+            .catch(() => undefined);
+        }
+      } else {
+        await storageSet(area!, {
+          [QB_REFLECTION_STORAGE_KEY]: pruneReflectionStore(store),
+        });
+      }
       console.log("[QB_SUPPORT][reflection] saved", {
         questionId: context.questionId,
         questionCode: context.info?.id ?? context.snapshot?.id ?? null,
@@ -5200,6 +5329,7 @@ async function saveReflectionImage(
   };
   if (inDb) {
     await pageImagesPut(storageKey, imageName, record);
+    void relayImage(context.questionId, record);
   } else {
     await storageSet(area!, {
       [storageKey]: {
@@ -5826,6 +5956,8 @@ async function syncReflectionPanel(reason: string) {
 
     const container = buildReflectionPanel(liveContext, saved, savedImages);
     livePlacement.parent.insertBefore(container, livePlacement.before);
+    // iPad: what the mini has not confirmed yet goes over a little at a time (UW Support relays it).
+    if (imagesInExtensionDb()) window.setTimeout(() => void backfillToMini().catch(() => { backfillStarted = false; }), 8000);
     console.log("[QB_SUPPORT][reflection] rendered", {
       reason,
       questionId: context.questionId,
