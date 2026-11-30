@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8"><title>QB Support page image store (0.1.33)</title>
+<pre id="result">RUNNING</pre>
+<script src="_pageimg.js"></script>
+<script>
+(async () => {
+  const out = document.getElementById('result');
+  const assert = (v, m) => { if (!v) throw Error(m); };
+  try {
+    await new Promise(r => { const q = indexedDB.deleteDatabase('qb_support_reflection_images'); q.onsuccess = q.onerror = q.onblocked = r; });
+    const key = 'qb_support_reflection_images_v1:q1';
+    assert(Object.keys(await PageImg.pageImagesGet(key)).length === 0, 'empty at first');
+    const big = 'data:image/png;base64,' + 'A'.repeat(6 * 1024 * 1024);
+    // Two attachments at once must both stay.
+    await Promise.all([PageImg.pageImagesPut(key, 'a.png', { imageDataUrl: big }), PageImg.pageImagesPut(key, 'b.png', { imageDataUrl: 'data:image/png;base64,B' })]);
+    const got = await PageImg.pageImagesGet(key);
+    assert(Object.keys(got).sort().join() === 'a.png,b.png', 'both images kept: ' + Object.keys(got));
+    assert(got['a.png'].imageDataUrl.length === big.length, 'a 6 MB image round-trips');
+    out.textContent = 'PASS page image store: empty start, two concurrent adds kept, 6 MB image';
+  } catch (error) { out.textContent = 'FAIL ' + error.stack; }
+})();
+</script>

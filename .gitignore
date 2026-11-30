@@ -7,3 +7,4 @@ FOR*.md
 .env
 .env.*
 build/
+tests/_pageimg.js

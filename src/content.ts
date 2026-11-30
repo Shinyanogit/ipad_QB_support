@@ -32,6 +32,7 @@ import {
   QB_REFLECTION_STORAGE_KEY,
 } from "./core/reflection";
 import { copyText, readCopyQuestion } from "./core/qbCopy";
+import { pageImagesGet, pageImagesPut } from "./lib/pageImageDb";
 import {
   detectMoshiLegacyContamination,
   extractMoshiReflectionData,
@@ -4125,18 +4126,22 @@ async function loadReflectionImageStore(
     }
   };
   if (!imagesInExtensionDb()) return legacy();
-  // The reflection box must always appear: if the image store does not answer, show what storage.local still
-  // holds (images not moved yet) and let the text load (2026-11-30: the box vanished when this threw).
+  // The reflection box must always appear. Three places on the iPad, shown together: storage.local (before
+  // 0.1.29), the background's database (0.1.29 to 0.1.32, asked briefly) and the page database (0.1.33 on).
   const old = await legacy();
+  let page: QBReflectionImageStore = {}, pageOk = true;
   try {
-    const db = await imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 5000);
-    lastImageSources = { db: Object.keys(db).length, old: Object.keys(old).length, dbAnswered: true };
-    return { ...old, ...db };
+    page = normalizeReflectionImageStore(await pageImagesGet(storageKey));
   } catch (error) {
-    console.warn("[QB_SUPPORT][reflection] image store unavailable", (error as Error)?.message);
-    lastImageSources = { db: 0, old: Object.keys(old).length, dbAnswered: false };
-    return old;
+    pageOk = false;
+    console.warn("[QB_SUPPORT][reflection] page image store unavailable", (error as Error)?.message);
   }
+  let background: QBReflectionImageStore = {};
+  try {
+    background = await imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 1500);
+  } catch { /* Most images never went there; the background may not answer. */ }
+  lastImageSources = { db: Object.keys(page).length + Object.keys(background).length, old: Object.keys(old).length, dbAnswered: pageOk };
+  return { ...old, ...background, ...page };
 }
 
 function getReflectionImageName(marker: string): string {
@@ -5175,7 +5180,7 @@ async function saveReflectionImage(
     createdAt: new Date().toISOString(),
   };
   if (inDb) {
-    await imageStoreMessage({ type: "QB_IMAGE_STORE_PUT", key: storageKey, imageName, record });
+    await pageImagesPut(storageKey, imageName, record);
   } else {
     await storageSet(area!, {
       [storageKey]: {

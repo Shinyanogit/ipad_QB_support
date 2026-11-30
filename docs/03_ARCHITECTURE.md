@@ -58,7 +58,8 @@
 
 ## 振り返り画像の置き場所（0.1.29）
 - Chrome: `storage.local` の `qb_support_reflection_images_v1:<questionId>`（`unlimitedStorage`）。Anki の取り出しはこれを読む。
-- Safari（iPad）: background の IndexedDB `qb_support_reflection_images`（object store `questions`、鍵は同じ文字列、値も同じ形）。ページは `QB_IMAGE_STORE_GET` / `QB_IMAGE_STORE_PUT` で頼み、10秒で見切る。判定は manifest に `unlimitedStorage` が無いこと。旧 storage.local の画像は移さず消さない（0.1.32）。ページは storage.local と IndexedDB の両方を読んで合わせる。mini が受け取ったと確かめた画像だけを将来消す。
+- Safari（iPad、0.1.33 から）: content script の IndexedDB `qb_support_reflection_images`（QB のページの origin）。background は使わない（iPad の background は止まることがあり、入れ直し前の script からは届かない）。0.1.29〜0.1.32 の旧仕様は次の行。
+- Safari（iPad、0.1.29〜0.1.32）: background の IndexedDB `qb_support_reflection_images`（object store `questions`、鍵は同じ文字列、値も同じ形）。ページは `QB_IMAGE_STORE_GET` / `QB_IMAGE_STORE_PUT` で頼み、10秒で見切る。判定は manifest に `unlimitedStorage` が無いこと。旧 storage.local の画像は移さず消さない（0.1.32）。ページは storage.local と IndexedDB の両方を読んで合わせる。mini が受け取ったと確かめた画像だけを将来消す。
 
 ## Backend（Cloud Run）
 - エンドポイント: `/health`, `/auth/start`, `/auth/session`, `/auth/callback`, `/auth/me`, `/settings`, `/chat`, `/chat/stream`
