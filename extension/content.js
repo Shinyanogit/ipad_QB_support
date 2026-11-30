@@ -4559,6 +4559,7 @@ ${expl}`].filter(Boolean).join("\n\n");
     }
     return store;
   }
+  var lastImageSources = null;
   function imagesInExtensionDb() {
     return !(getManifest()?.permissions || []).includes("unlimitedStorage");
   }
@@ -4586,12 +4587,15 @@ ${expl}`].filter(Boolean).join("\n\n");
       }
     };
     if (!imagesInExtensionDb()) return legacy();
+    const old = await legacy();
     try {
-      const [db, old] = await Promise.all([imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 5e3), legacy()]);
+      const db = await imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 5e3);
+      lastImageSources = { db: Object.keys(db).length, old: Object.keys(old).length, dbAnswered: true };
       return { ...old, ...db };
     } catch (error) {
       console.warn("[QB_SUPPORT][reflection] image store unavailable", error?.message);
-      return legacy();
+      lastImageSources = { db: 0, old: Object.keys(old).length, dbAnswered: false };
+      return old;
     }
   }
   function getReflectionImageName(marker) {
@@ -5550,6 +5554,9 @@ ${serializeReflectionList(nested, depth + 1)}`;
     const footer = document.createElement("div");
     footer.className = "qb-support-reflection-footer";
     footer.textContent = "\u554F\u984CID\u30FB\u554F\u984C\u6587\u30FB\u9078\u629E\u80A2\u30FB\u6DFB\u4ED8\u753B\u50CF\u3068\u3068\u3082\u306BAnki\u751F\u6210\u7528\u30C7\u30FC\u30BF\u3068\u3057\u3066\u4FDD\u5B58\u3057\u307E\u3059";
+    if (imagesInExtensionDb() && lastImageSources) {
+      footer.textContent += lastImageSources.dbAnswered ? `\uFF08\u753B\u50CF: \u65B0\u3057\u3044\u4FDD\u5B58\u5148 ${lastImageSources.db}\u679A\u30FB\u5143\u306E\u4FDD\u5B58\u5148 ${lastImageSources.old}\u679A\uFF09` : `\uFF08\u753B\u50CF: \u65B0\u3057\u3044\u4FDD\u5B58\u5148\u304C\u5FDC\u7B54\u3057\u307E\u305B\u3093\u30FB\u5143\u306E\u4FDD\u5B58\u5148 ${lastImageSources.old}\u679A\uFF09`;
+    }
     let saveTimer = null;
     let lastSavedText = saved?.reflection ?? "";
     let attachmentChain = Promise.resolve();

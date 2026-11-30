@@ -43,17 +43,6 @@ async function idbPut(key: string, value: Record<string, unknown>): Promise<void
   });
 }
 
-function storageRemove(keys: string[]): Promise<void> {
-  const area = webext.storage?.local;
-  if (!area) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    try {
-      const result = (area as any).remove(keys, () => resolve());
-      if (result && typeof result.then === "function") result.then(resolve, reject);
-    } catch (error) { reject(error); }
-  });
-}
-
 function storageSetFlag(): Promise<void> {
   const area = webext.storage?.local;
   if (!area) return Promise.resolve();
@@ -73,8 +62,9 @@ function serial<T>(task: () => Promise<T>): Promise<T> {
   return next;
 }
 
-// Images saved to storage.local before this change move here once: copied, read back, then removed from
-// storage.local (which frees its quota for the reflection text). A copy that does not read back stays put.
+// Images saved to storage.local before this change are copied here once and read back. They are NOT removed
+// from storage.local (0.1.31): whether this IndexedDB survives a reinstall on the iPad is not known yet, so the
+// old copy stays until the mini holds the image (2026-11-30).
 let migrated: Promise<void> | null = null;
 export function migrateImagesOnce(): Promise<void> {
   migrated ||= serial(async () => {
@@ -91,11 +81,10 @@ export function migrateImagesOnce(): Promise<void> {
       const check = await idbGet(key);
       if (check && Object.keys(value as object).every((name) => name in check)) moved.push(key);
     }
-    if (moved.length) await storageRemove(moved);
     if (moved.length === Object.keys(all || {}).filter((key) => key.startsWith(QB_REFLECTION_IMAGE_STORAGE_PREFIX)).length) {
       await storageSetFlag();
     }
-    console.log("[QB_SUPPORT][images] moved to IndexedDB", { count: moved.length });
+    console.log("[QB_SUPPORT][images] copied to IndexedDB", { count: moved.length });
   }).catch((error) => {
     migrated = null;
     console.warn("[QB_SUPPORT][images] migration failed", error?.name || error);

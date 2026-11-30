@@ -4091,6 +4091,9 @@ function normalizeReflectionImageStore(value: unknown): QBReflectionImageStore {
   return store;
 }
 
+// Where this question's images were found, shown in the box's footer on the iPad.
+let lastImageSources: { db: number; old: number; dbAnswered: boolean } | null = null;
+
 // The iPad (Safari) build keeps images in the background's IndexedDB: Safari caps storage.local and the
 // owner hit "Exceeded storage quota" (2026-11-30). The Chrome build, which the Anki pipeline reads, is unchanged.
 function imagesInExtensionDb(): boolean {
@@ -4124,12 +4127,15 @@ async function loadReflectionImageStore(
   if (!imagesInExtensionDb()) return legacy();
   // The reflection box must always appear: if the image store does not answer, show what storage.local still
   // holds (images not moved yet) and let the text load (2026-11-30: the box vanished when this threw).
+  const old = await legacy();
   try {
-    const [db, old] = await Promise.all([imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 5000), legacy()]);
+    const db = await imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 5000);
+    lastImageSources = { db: Object.keys(db).length, old: Object.keys(old).length, dbAnswered: true };
     return { ...old, ...db };
   } catch (error) {
     console.warn("[QB_SUPPORT][reflection] image store unavailable", (error as Error)?.message);
-    return legacy();
+    lastImageSources = { db: 0, old: Object.keys(old).length, dbAnswered: false };
+    return old;
   }
 }
 
@@ -5423,6 +5429,12 @@ function buildReflectionPanel(
   footer.className = "qb-support-reflection-footer";
   footer.textContent =
     "問題ID・問題文・選択肢・添付画像とともにAnki生成用データとして保存します";
+  if (imagesInExtensionDb() && lastImageSources) {
+    // The iPad tells where its images are (0.1.31): the extension database, the old store, or no answer.
+    footer.textContent += lastImageSources.dbAnswered
+      ? `（画像: 新しい保存先 ${lastImageSources.db}枚・元の保存先 ${lastImageSources.old}枚）`
+      : `（画像: 新しい保存先が応答しません・元の保存先 ${lastImageSources.old}枚）`;
+  }
 
   let saveTimer: number | null = null;
   let lastSavedText = saved?.reflection ?? "";

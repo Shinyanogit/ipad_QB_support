@@ -24,7 +24,7 @@
     const send = message => new Promise(resolve => { const keep = listener(message, { id: 'ext', url: 'https://qb.medilink-study.com/quiz' }, resolve); if (keep !== true) resolve(undefined); });
     const got = await send({ type: 'QB_IMAGE_STORE_GET', key: 'qb_support_reflection_images_v1:q1' });
     assert(got?.ok && got.store['QB_118A1_reflection_1.png'], 'old image moved and readable: ' + JSON.stringify(got));
-    assert(!('qb_support_reflection_images_v1:q1' in stored) && stored.qb_support_reflection_records_v1, 'old key removed, other data kept');
+    assert(('qb_support_reflection_images_v1:q1' in stored) && stored.qb_support_reflection_records_v1, 'old copy kept (0.1.31), other data kept');
     assert(stored.qb_support_images_idb_migrated_v1 === true, 'migration flag');
     const put = await send({ type: 'QB_IMAGE_STORE_PUT', key: 'qb_support_reflection_images_v1:q1', imageName: 'QB_118A1_reflection_2.png',
       record: { questionId: 'q1', imageName: 'QB_118A1_reflection_2.png', imageDataUrl: png, sha256: 'b' } });
