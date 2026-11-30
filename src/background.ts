@@ -1,9 +1,8 @@
 import { webext } from "./lib/webext";
-import { getImageStore, migrateImagesOnce, putImage } from "./lib/imageDb";
+import { getImageStore, putImage } from "./lib/imageDb";
 
 // Safari (no unlimitedStorage) keeps reflection images in this extension's IndexedDB; Chrome keeps storage.local.
 const IMAGES_IN_DB = !((webext.runtime?.getManifest?.()?.permissions as string[] | undefined) || []).includes("unlimitedStorage");
-if (IMAGES_IN_DB) void migrateImagesOnce();
 
 type IdentityApi = NonNullable<typeof webext.identity>;
 

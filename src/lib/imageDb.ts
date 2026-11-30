@@ -3,12 +3,10 @@
 // unlimitedStorage is not honoured there, so the iPad build keeps image stores here, in the background's
 // origin (never the QB page's). The Chrome build keeps storage.local with unlimitedStorage, which the Anki
 // pipeline reads. One record per question, the same shape as the storage.local value.
-import { webext, storageGet } from "./webext";
 import { QB_REFLECTION_IMAGE_STORAGE_PREFIX } from "../core/reflection";
 
 const DB_NAME = "qb_support_reflection_images";
 const STORE = "questions";
-const MIGRATED_FLAG = "qb_support_images_idb_migrated_v1";
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 function openDb(): Promise<IDBDatabase> {
@@ -43,16 +41,6 @@ async function idbPut(key: string, value: Record<string, unknown>): Promise<void
   });
 }
 
-function storageSetFlag(): Promise<void> {
-  const area = webext.storage?.local;
-  if (!area) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    try {
-      const result = (area as any).set({ [MIGRATED_FLAG]: true }, () => resolve());
-      if (result && typeof result.then === "function") result.then(resolve, reject);
-    } catch (error) { reject(error); }
-  });
-}
 
 // One chain: the migration and every write run in order, so a merge never loses another write.
 let chain: Promise<unknown> = Promise.resolve();
@@ -62,34 +50,11 @@ function serial<T>(task: () => Promise<T>): Promise<T> {
   return next;
 }
 
-// Images saved to storage.local before this change are copied here once and read back. They are NOT removed
-// from storage.local (0.1.31): whether this IndexedDB survives a reinstall on the iPad is not known yet, so the
-// old copy stays until the mini holds the image (2026-11-30).
-let migrated: Promise<void> | null = null;
+// No copying of the images storage.local already holds (0.1.32): the page reads both stores and shows them
+// together, and the old copies stay until the mini holds them. Copying every image on each request, because
+// a full storage.local could not take the "done" flag, made attaching time out (2026-11-30).
 export function migrateImagesOnce(): Promise<void> {
-  migrated ||= serial(async () => {
-    const area = webext.storage?.local;
-    if (!area) return;
-    const flag = await storageGet(area as any, MIGRATED_FLAG);
-    if (flag?.[MIGRATED_FLAG] === true) return;
-    const all = await storageGet(area as any, null as any);
-    const moved: string[] = [];
-    for (const [key, value] of Object.entries(all || {})) {
-      if (!key.startsWith(QB_REFLECTION_IMAGE_STORAGE_PREFIX) || !value || typeof value !== "object") continue;
-      const existing = (await idbGet(key)) || {};
-      await idbPut(key, { ...(value as Record<string, unknown>), ...existing });
-      const check = await idbGet(key);
-      if (check && Object.keys(value as object).every((name) => name in check)) moved.push(key);
-    }
-    if (moved.length === Object.keys(all || {}).filter((key) => key.startsWith(QB_REFLECTION_IMAGE_STORAGE_PREFIX)).length) {
-      await storageSetFlag();
-    }
-    console.log("[QB_SUPPORT][images] copied to IndexedDB", { count: moved.length });
-  }).catch((error) => {
-    migrated = null;
-    console.warn("[QB_SUPPORT][images] migration failed", error?.name || error);
-  });
-  return migrated;
+  return Promise.resolve();
 }
 
 function validKey(key: unknown): key is string {
@@ -98,7 +63,6 @@ function validKey(key: unknown): key is string {
 
 export async function getImageStore(key: unknown): Promise<Record<string, unknown>> {
   if (!validKey(key)) throw new Error("invalid image key");
-  await migrateImagesOnce();
   return (await idbGet(key)) || {};
 }
 
@@ -106,10 +70,10 @@ export function putImage(key: unknown, imageName: unknown, record: unknown): Pro
   if (!validKey(key) || typeof imageName !== "string" || !imageName || !record || typeof record !== "object") {
     return Promise.reject(new Error("invalid image record"));
   }
-  return migrateImagesOnce().then(() => serial(async () => {
+  return serial(async () => {
     const store = (await idbGet(key)) || {};
     store[imageName] = record;
     await idbPut(key, store);
     return (await idbGet(key)) || {};
-  }));
+  });
 }
