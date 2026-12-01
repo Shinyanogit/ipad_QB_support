@@ -859,51 +859,111 @@ ${expl}`].filter(Boolean).join("\n\n");
   }
 
   // src/lib/pageImageDb.ts
-  var DB_NAME = "qb_support_reflection_images";
+  var DB_NAME = "qb_support_reflections";
+  var DB_VERSION = 1;
+  var LEGACY_DB_NAME = "qb_support_reflection_images";
   var IMAGES = "questions";
   var RECORDS = "records";
   var RELAY = "relay";
-  var dbPromise = null;
+  var LEGACY_WAIT_MS = 1200;
+  var LEGACY_RETRY_MS = 3e4;
+  var DB_BLOCKED_MESSAGE = "QB \u306E\u53E4\u3044\u30BF\u30D6\u304C\u4FDD\u5B58\u5148\u3092\u4F7F\u3063\u3066\u3044\u307E\u3059\u3002QB \u306E\u30BF\u30D6\u3092\u3059\u3079\u3066\u9589\u3058\u3066\u958B\u304D\u76F4\u3057\u3066\u304F\u3060\u3055\u3044";
+  var IMAGE_NAME_TAKEN = "image name taken";
+  var current = null;
   function openDb() {
-    dbPromise || (dbPromise = new Promise((resolve, reject) => {
-      const request = indexedDB.open(DB_NAME, 2);
-      request.onupgradeneeded = () => {
-        for (const name of [IMAGES, RECORDS, RELAY]) {
-          if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name);
+    if (!current) {
+      let block = () => void 0;
+      const blocked = new Promise((_, reject) => {
+        block = reject;
+      });
+      blocked.catch(() => void 0);
+      const entry = { db: Promise.resolve(), ready: false, blocked };
+      entry.db = new Promise((resolve, reject) => {
+        const request = indexedDB.open(DB_NAME, DB_VERSION);
+        request.onupgradeneeded = () => {
+          for (const name of [IMAGES, RECORDS, RELAY]) {
+            if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name);
+          }
+        };
+        request.onsuccess = () => {
+          const db = request.result;
+          entry.ready = true;
+          db.onversionchange = () => {
+            db.close();
+            if (current === entry) current = null;
+          };
+          resolve(db);
+        };
+        request.onerror = () => {
+          if (current === entry) current = null;
+          reject(request.error || new Error("IndexedDB open failed"));
+        };
+        request.onblocked = () => block(new Error(DB_BLOCKED_MESSAGE));
+      });
+      entry.db.catch(() => void 0);
+      current = entry;
+    }
+    return current.ready ? current.db : Promise.race([current.db, current.blocked]);
+  }
+  var legacy = null;
+  var legacyRetryAt = 0;
+  function openLegacy() {
+    if (legacy) return legacy;
+    if (Date.now() < legacyRetryAt) return Promise.resolve(null);
+    const attempt = new Promise((resolve) => {
+      let settled = false;
+      const finish = (db) => {
+        if (!settled) {
+          settled = true;
+          resolve(db);
         }
       };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => {
-        dbPromise = null;
-        reject(request.error || new Error("IndexedDB open failed"));
+      let request;
+      try {
+        request = indexedDB.open(LEGACY_DB_NAME);
+      } catch {
+        finish(null);
+        return;
+      }
+      request.onupgradeneeded = () => {
+        try {
+          request.transaction?.abort();
+        } catch {
+        }
       };
-      request.onblocked = () => {
-        dbPromise = null;
-        reject(new Error("IndexedDB blocked"));
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          if (legacy === attempt) legacy = null;
+        };
+        if (settled) {
+          db.close();
+          return;
+        }
+        finish(db);
       };
-    }));
-    return dbPromise;
+      request.onerror = () => finish(null);
+      request.onblocked = () => finish(null);
+      window.setTimeout(() => finish(null), LEGACY_WAIT_MS);
+    });
+    legacy = attempt;
+    attempt.then((db) => {
+      if (!db && legacy === attempt) {
+        legacy = null;
+        legacyRetryAt = Date.now() + LEGACY_RETRY_MS;
+      }
+    });
+    return attempt;
   }
-  async function get(storeName, key) {
-    const db = await openDb();
+  function readRequest(db, storeName, make) {
     return new Promise((resolve, reject) => {
-      const request = db.transaction(storeName, "readonly").objectStore(storeName).get(key);
+      const request = make(db.transaction(storeName, "readonly").objectStore(storeName));
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
   }
-  async function put(storeName, key, value) {
-    const db = await openDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(storeName, "readwrite");
-      tx.objectStore(storeName).put(value, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
-    });
-  }
-  async function all(storeName) {
-    const db = await openDb();
+  function cursorAll(db, storeName) {
     return new Promise((resolve, reject) => {
       const out = [];
       const request = db.transaction(storeName, "readonly").objectStore(storeName).openCursor();
@@ -919,39 +979,93 @@ ${expl}`].filter(Boolean).join("\n\n");
       request.onerror = () => reject(request.error);
     });
   }
+  async function legacyRead(storeName, read, fallback) {
+    try {
+      const db = await openLegacy();
+      if (!db || !db.objectStoreNames.contains(storeName)) return fallback;
+      return await read(db);
+    } catch {
+      return fallback;
+    }
+  }
+  async function get(storeName, key) {
+    return readRequest(await openDb(), storeName, (store) => store.get(key));
+  }
+  function legacyGet(storeName, key) {
+    return legacyRead(storeName, (db) => readRequest(db, storeName, (store) => store.get(key)), void 0);
+  }
+  async function put(storeName, key, value) {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, "readwrite");
+      tx.objectStore(storeName).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
+    });
+  }
+  async function all(storeName) {
+    return cursorAll(await openDb(), storeName);
+  }
+  function legacyAll(storeName) {
+    return legacyRead(storeName, (db) => cursorAll(db, storeName), []);
+  }
+  var newer = (a, b) => {
+    if (a === void 0) return b;
+    if (b === void 0) return a;
+    return String(b?.updatedAt ?? "") >= String(a?.updatedAt ?? "") ? b : a;
+  };
   async function pageImagesGet(key) {
-    return await get(IMAGES, key) ?? {};
+    const [current2, old] = await Promise.all([get(IMAGES, key), legacyGet(IMAGES, key)]);
+    return { ...old ?? {}, ...current2 ?? {} };
   }
   async function pageImagesPut(key, imageName, record) {
+    const incoming = record?.sha256;
+    const old = (await legacyGet(IMAGES, key) ?? {})[imageName];
+    if (old?.sha256 && incoming && old.sha256 !== incoming) throw new Error(IMAGE_NAME_TAKEN);
     const db = await openDb();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(IMAGES, "readwrite");
       const store = tx.objectStore(IMAGES);
       let merged = {};
+      let taken = false;
       const read = store.get(key);
       read.onsuccess = () => {
+        const held = (read.result ?? {})[imageName];
+        if (held?.sha256 && incoming && held.sha256 !== incoming) {
+          taken = true;
+          tx.abort();
+          return;
+        }
         merged = { ...read.result ?? {}, [imageName]: record };
         store.put(merged, key);
       };
       tx.oncomplete = () => resolve(merged);
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
+      tx.onerror = () => reject(taken ? new Error(IMAGE_NAME_TAKEN) : tx.error);
+      tx.onabort = () => reject(taken ? new Error(IMAGE_NAME_TAKEN) : tx.error || new Error("IndexedDB write aborted"));
     });
   }
-  function pageRecordGet(questionId) {
-    return get(RECORDS, questionId);
+  async function pageRecordGet(questionId) {
+    const [current2, old] = await Promise.all([get(RECORDS, questionId), legacyGet(RECORDS, questionId)]);
+    return newer(old, current2);
   }
   function pageRecordPut(questionId, record) {
     return put(RECORDS, questionId, record);
   }
-  function pageRecordsAll() {
-    return all(RECORDS);
+  async function pageRecordsAll() {
+    const [current2, old] = await Promise.all([all(RECORDS), legacyAll(RECORDS)]);
+    const out = new Map(old);
+    for (const [key, value] of current2) out.set(key, newer(out.get(key), value));
+    return [...out];
   }
-  function pageImageStoresAll() {
-    return all(IMAGES);
+  async function pageImageStoresAll() {
+    const [current2, old] = await Promise.all([all(IMAGES), legacyAll(IMAGES)]);
+    const out = new Map(old);
+    for (const [key, value] of current2) out.set(key, { ...out.get(key) ?? {}, ...value });
+    return [...out];
   }
-  function relayMarkGet(key) {
-    return get(RELAY, key);
+  async function relayMarkGet(key) {
+    return await get(RELAY, key) ?? await legacyGet(RELAY, key);
   }
   function relayMarkPut(key, value) {
     return put(RELAY, key, value);
@@ -1878,8 +1992,8 @@ ${expl}`].filter(Boolean).join("\n\n");
     if (!data?.settings || typeof data.settings !== "object") return null;
     return data.settings;
   }
-  function buildRemoteSettingsPayload(current) {
-    const { chatOpen, ...rest } = current;
+  function buildRemoteSettingsPayload(current2) {
+    const { chatOpen, ...rest } = current2;
     return rest;
   }
   async function syncSettingsToRemote() {
@@ -2872,8 +2986,8 @@ ${expl}`].filter(Boolean).join("\n\n");
   }
   function getEffectiveElementBackground(element) {
     const layers = [];
-    for (let current = element; current; current = current.parentElement) {
-      const color = parseComputedRgb(getComputedStyle(current).backgroundColor);
+    for (let current2 = element; current2; current2 = current2.parentElement) {
+      const color = parseComputedRgb(getComputedStyle(current2).backgroundColor);
       if (color && color.a > 0.01) layers.push(color);
       if (color?.a && color.a >= 0.995) break;
     }
@@ -4673,11 +4787,11 @@ ${expl}`].filter(Boolean).join("\n\n");
     for (const questionId of questions) {
       const images = await loadReflectionImageStore(questionId);
       const legacyKey = getReflectionImageStorageKey(questionId);
-      let legacy = {};
+      let legacy2 = {};
       try {
-        legacy = area ? normalizeReflectionImageStore((await storageGet(area, legacyKey))?.[legacyKey]) : {};
+        legacy2 = area ? normalizeReflectionImageStore((await storageGet(area, legacyKey))?.[legacyKey]) : {};
       } catch {
-        legacy = {};
+        legacy2 = {};
       }
       const moved = [];
       for (const image of Object.values(images)) {
@@ -4688,7 +4802,7 @@ ${expl}`].filter(Boolean).join("\n\n");
           else failed++;
           await pause();
         }
-        if (onMini && legacy[image.imageName]?.sha256 === image.sha256) {
+        if (onMini && legacy2[image.imageName]?.sha256 === image.sha256) {
           try {
             await pageImagesPut(legacyKey, image.imageName, image);
             const check = normalizeReflectionImageStore(await pageImagesGet(legacyKey));
@@ -4698,7 +4812,7 @@ ${expl}`].filter(Boolean).join("\n\n");
         }
       }
       if (moved.length && area) {
-        const rest = Object.fromEntries(Object.entries(legacy).filter(([name]) => !moved.includes(name)));
+        const rest = Object.fromEntries(Object.entries(legacy2).filter(([name]) => !moved.includes(name)));
         await storageSet(area, { [legacyKey]: rest }).catch(() => void 0);
       }
     }
@@ -4815,7 +4929,7 @@ ${expl}`].filter(Boolean).join("\n\n");
   async function loadReflectionImageStore(questionId) {
     const storageKey = getReflectionImageStorageKey(questionId);
     const area = webext.storage?.local ?? getStorageArea(false);
-    const legacy = async () => {
+    const legacy2 = async () => {
       if (!area) return {};
       try {
         const stored = await storageGet(area, storageKey);
@@ -4824,8 +4938,8 @@ ${expl}`].filter(Boolean).join("\n\n");
         return {};
       }
     };
-    if (!imagesInExtensionDb()) return legacy();
-    const old = await legacy();
+    if (!imagesInExtensionDb()) return legacy2();
+    const old = await legacy2();
     let page = {}, pageOk = true;
     try {
       page = normalizeReflectionImageStore(await withStepTimeout(pageImagesGet(storageKey), 3e3, "\u753B\u50CF\u306E\u8AAD\u307F\u51FA\u3057"));
@@ -4859,10 +4973,10 @@ ${expl}`].filter(Boolean).join("\n\n");
   }
   function openReflectionImageLightbox(dataUrl, filename) {
     if (!dataUrl.startsWith("data:image/")) return;
-    const current = document.getElementById(
+    const current2 = document.getElementById(
       REFLECTION_LIGHTBOX_ID
     );
-    current?.__qbSupportReflectionClose?.();
+    current2?.__qbSupportReflectionClose?.();
     const overlay = document.createElement("div");
     overlay.id = REFLECTION_LIGHTBOX_ID;
     overlay.setAttribute("role", "dialog");
@@ -5597,22 +5711,33 @@ ${serializeReflectionList(nested, depth + 1)}`;
         )?.[1] ?? 0
       )
     ).filter((value) => Number.isFinite(value));
-    const index = (indexes.length ? Math.max(...indexes) : 0) + 1;
-    const imageName = `${baseName}_reflection_${index}.png`;
-    const record = {
+    let index = (indexes.length ? Math.max(...indexes) : 0) + 1;
+    const makeRecord = (imageName2) => ({
       schemaVersion: 1,
       source: "QB_support",
       questionId: context.questionId,
       questionCode: context.info?.id ?? context.snapshot?.id ?? null,
-      imageName,
+      imageName: imageName2,
       mimeType: "image/png",
       imageDataUrl,
       byteLength: bytes.byteLength,
       sha256,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
+    });
+    let imageName = `${baseName}_reflection_${index}.png`;
+    let record = makeRecord(imageName);
     if (inDb) {
-      await pageImagesPut(storageKey, imageName, record);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await pageImagesPut(storageKey, imageName, record);
+          break;
+        } catch (error) {
+          if (error?.message !== IMAGE_NAME_TAKEN || attempt >= 8) throw error;
+          index += 1;
+          imageName = `${baseName}_reflection_${index}.png`;
+          record = makeRecord(imageName);
+        }
+      }
       void relayImage(context.questionId, record);
     } else {
       await storageSet(area, {
@@ -6116,11 +6241,11 @@ ${serializeReflectionList(nested, depth + 1)}`;
       if (!liveContext || liveContext.questionId !== context.questionId || !livePlacement) {
         return;
       }
-      const current = document.getElementById(
+      const current2 = document.getElementById(
         REFLECTION_CONTAINER_ID
       );
-      if (current?.dataset.questionId === context.questionId) return;
-      if (current) removeReflectionPanel("replace-stale-panel");
+      if (current2?.dataset.questionId === context.questionId) return;
+      if (current2) removeReflectionPanel("replace-stale-panel");
       const container = buildReflectionPanel(liveContext, saved, savedImages);
       livePlacement.parent.insertBefore(container, livePlacement.before);
       if (imagesInExtensionDb()) window.setTimeout(() => void backfillToMini().catch(() => {
@@ -6491,8 +6616,8 @@ ${serializeReflectionList(nested, depth + 1)}`;
     );
   }
   function removeHeaderGearButton() {
-    const legacy = document.getElementById("qb-support-gear");
-    if (legacy) legacy.remove();
+    const legacy2 = document.getElementById("qb-support-gear");
+    if (legacy2) legacy2.remove();
   }
   function updateInfoPanel(info) {
     if (!panel) return;
