@@ -71,7 +71,7 @@
 - 既存の画像なしschema v1レコードはそのまま有効で、移行処理は不要。
 
 ## `qb_support_reflection_images_v1:<questionId>`
-- 保存先: `storage.local`
+- 保存先: Chrome は `storage.local`。Safari（iPad）は 0.1.36 から content script の IndexedDB `qb_support_reflections` 版 1 の object store `questions`（鍵がこの文字列、値は同じ形）。0.1.33〜0.1.35 に書かれた分は IndexedDB `qb_support_reflection_images` に残り、読むだけ（`docs/03_ARCHITECTURE.md` の画像の保存先）。同じ DB の `records`（鍵 questionId、本文レコード）と `relay`（`r:<questionId>` → updatedAt、`i:<questionId>|<imageName>` → sha256）も同じ扱い。
 - 型: `Record<imageName, QBReflectionImageRecord>`
 - 本文レコードとは別キーで、問題UUIDごとに分割する。
 - 各画像:

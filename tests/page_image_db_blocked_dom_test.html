@@ -1,0 +1,73 @@
+<!doctype html><meta charset="utf-8"><title>QB Support page store with older tabs open (0.1.36)</title>
+<pre id="result">RUNNING</pre>
+<script src="_pageimg.js"></script>
+<script>
+(async () => {
+  const out = document.getElementById('result');
+  const assert = (v, m) => { if (!v) throw Error(m); };
+  // Settles within ms, or says it gave no answer (the device's failure: a write that never answers).
+  const within = (p, ms) => Promise.race([p.then(v => ({ ok: true, v }), e => ({ ok: false, e: String(e && e.message || e) })),
+    new Promise(r => setTimeout(() => r({ hung: true }), ms))]);
+  const drop = name => new Promise(r => { const q = indexedDB.deleteDatabase(name); q.onsuccess = q.onerror = q.onblocked = r; });
+  const names = async () => (await indexedDB.databases()).map(d => d.name);
+  try {
+    await drop('qb_support_reflection_images');
+    await drop('qb_support_reflections');
+    const key = 'qb_support_reflection_images_v1:q1';
+    // A tab left from 0.1.33 or 0.1.34: version 1, one image, opened once and never closed, no versionchange handler.
+    const old = await new Promise((resolve, reject) => {
+      const q = indexedDB.open('qb_support_reflection_images', 1);
+      q.onupgradeneeded = () => q.result.createObjectStore('questions');
+      q.onsuccess = () => {
+        const tx = q.result.transaction('questions', 'readwrite');
+        tx.objectStore('questions').put({ 'QB_1_reflection_1.png': { sha256: 'old', imageDataUrl: 'data:image/png;base64,O' } }, key);
+        tx.oncomplete = () => resolve(q.result);
+      };
+      q.onerror = () => reject(q.error);
+    });
+    // The box draw (two reads at once), then the attach (an image write, then the text write): all answer at once
+    // and succeed, and the old tab's image is shown with the new one.
+    const first = await Promise.all([within(PageImg.pageRecordGet('q1'), 2500), within(PageImg.pageImagesGet(key), 2500)]);
+    assert(first[0].ok && first[1].ok, 'draw reads with the old tab open: ' + JSON.stringify(first));
+    assert(first[1].v['QB_1_reflection_1.png']?.sha256 === 'old', 'the old tab\'s image is read: ' + JSON.stringify(first[1]));
+    const write = await within(PageImg.pageImagesPut(key, 'QB_1_reflection_2.png', { sha256: 'new', imageDataUrl: 'data:image/png;base64,N' }), 1500);
+    assert(write.ok, 'image write with the old tab open: ' + JSON.stringify(write));
+    const text = await within(PageImg.pageRecordPut('q1', { questionId: 'q1', reflection: 'a', updatedAt: '2026-12-02T01:00:00.000Z' }), 1500);
+    assert(text.ok, 'text write with the old tab open: ' + JSON.stringify(text));
+    const both = await PageImg.pageImagesGet(key);
+    assert(Object.keys(both).sort().join() === 'QB_1_reflection_1.png,QB_1_reflection_2.png', 'old and new images together: ' + Object.keys(both));
+    assert((await PageImg.pageRecordGet('q1')).reflection === 'a', 'text read back');
+    // A different image under a name the old database already holds is refused (the caller takes the next number);
+    // the same image is fine.
+    const clash = await within(PageImg.pageImagesPut(key, 'QB_1_reflection_1.png', { sha256: 'other', imageDataUrl: 'data:image/png;base64,X' }), 2500);
+    assert(!clash.ok && clash.e === PageImg.IMAGE_NAME_TAKEN, 'a name taken in the old database: ' + JSON.stringify(clash));
+    assert((await within(PageImg.pageImagesPut(key, 'QB_1_reflection_1.png', { sha256: 'old', imageDataUrl: 'data:image/png;base64,O' }), 2500)).ok, 'the same image again');
+    // A tab left from 0.1.35 asks for version 2 of the old database and waits behind the 0.1.33 tab. Opens of the
+    // old database now queue behind it: writes still answer at once, reads answer without the old part.
+    let pendingDone = false;
+    const pending = indexedDB.open('qb_support_reflection_images', 2);
+    pending.onupgradeneeded = () => { for (const s of ['records', 'relay']) if (!pending.result.objectStoreNames.contains(s)) pending.result.createObjectStore(s); };
+    pending.onsuccess = () => { pendingDone = true; pending.result.onversionchange = () => pending.result.close(); };
+    await new Promise(r => setTimeout(r, 200));
+    const write2 = await within(PageImg.pageImagesPut('qb_support_reflection_images_v1:q2', 'QB_2_reflection_1.png', { sha256: 'q2', imageDataUrl: 'data:image/png;base64,Q' }), 4000);
+    assert(write2.ok, 'image write with a 0.1.35 tab waiting too: ' + JSON.stringify(write2));
+    const text2 = await within(PageImg.pageRecordPut('q2', { questionId: 'q2', reflection: 'b', updatedAt: '2026-12-02T01:01:00.000Z' }), 1500);
+    assert(text2.ok, 'text write with a 0.1.35 tab waiting too: ' + JSON.stringify(text2));
+    const read2 = await within(PageImg.pageImagesGet('qb_support_reflection_images_v1:q2'), 4000);
+    assert(read2.ok && read2.v['QB_2_reflection_1.png']?.sha256 === 'q2', 'read with a 0.1.35 tab waiting: ' + JSON.stringify(read2));
+    // The old tab closes: the waiting upgrade finishes, and the old database is read again.
+    old.close();
+    await new Promise(r => setTimeout(r, 300));
+    assert(pendingDone, 'the 0.1.35 tab\'s upgrade finishes once the old tab closes');
+    pending.result.close();
+    // A newer QB Support in another tab (version 2 of the new database) is not blocked by this one: it lets go.
+    const newer = await within(new Promise((resolve, reject) => {
+      const q = indexedDB.open('qb_support_reflections', 2);
+      q.onsuccess = () => resolve(q.result); q.onerror = () => reject(q.error); q.onblocked = () => reject(Error('blocked'));
+    }), 3000);
+    assert(newer.ok, 'a newer version opens without being blocked: ' + JSON.stringify(newer));
+    newer.v.close();
+    out.textContent = 'PASS older tabs open: draw reads, image write and text write answer and succeed; old images shown with new ones; a name taken in the old database is refused; a 0.1.35 tab waiting does not hold writes; a newer version is not blocked';
+  } catch (error) { out.textContent = 'FAIL ' + error.stack; }
+})();
+</script>

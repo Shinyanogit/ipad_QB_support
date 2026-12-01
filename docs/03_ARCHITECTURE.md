@@ -58,7 +58,8 @@
 
 ## 振り返り画像の置き場所（0.1.29）
 - Chrome: `storage.local` の `qb_support_reflection_images_v1:<questionId>`（`unlimitedStorage`）。Anki の取り出しはこれを読む。
-- Safari（iPad、0.1.33 から）: content script の IndexedDB `qb_support_reflection_images`（QB のページの origin）。background は使わない（iPad の background は止まることがあり、入れ直し前の script からは届かない）。0.1.29〜0.1.32 の旧仕様は次の行。
+- Safari（iPad、0.1.36 から）: content script の IndexedDB `qb_support_reflections`（版 1、QB のページの origin、object store は `questions` 画像、`records` 本文、`relay` mini の受領）に書く。background は使わない（iPad の background は止まることがあり、入れ直し前の script からは届かない）。接続は `onversionchange` で手放し、後の版の upgrade を塞がない。
+- Safari（iPad、0.1.33〜0.1.35）: 同じく content script の IndexedDB `qb_support_reflection_images`。0.1.33 と 0.1.34 は版 1 で開いて閉じず、0.1.35 は store を足すため版 2 を求めた。0.1.34 以前の QB のタブが開いたままだと upgrade が待たされ、後の open もその後ろに並んで返らない（画像は20秒、本文は5秒で見切れて保存できなかった。2026-11-30 本人の再報告、WebKit で再現）。0.1.36 からはここへ書かず、版を付けずに開いて読むだけ（upgrade にならないので塞がれない。0.1.35 のタブの upgrade 待ちの後ろに並ぶことはあるので、1.2秒で見切る）。読み出しは両方を合わせ、同じ名前は新しい方。古いタブが古い方に入れた名前と違う画像は上書きせず、次の番号を取る。存在しない時は作らない（版なしの open が作ろうとしたら中止する）。0.1.29〜0.1.32 の旧仕様は次の行。
 - Safari（iPad、0.1.29〜0.1.32）: background の IndexedDB `qb_support_reflection_images`（object store `questions`、鍵は同じ文字列、値も同じ形）。ページは `QB_IMAGE_STORE_GET` / `QB_IMAGE_STORE_PUT` で頼み、10秒で見切る。判定は manifest に `unlimitedStorage` が無いこと。旧 storage.local の画像は移さず消さない（0.1.32）。ページは storage.local と IndexedDB の両方を読んで合わせる。mini が受け取ったと確かめた画像だけを将来消す。
 
 ## Backend（Cloud Run）

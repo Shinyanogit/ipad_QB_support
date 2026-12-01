@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><title>QB Support page image store (0.1.33)</title>
+<!doctype html><meta charset="utf-8"><title>QB Support page image store (0.1.33, two databases since 0.1.36)</title>
 <pre id="result">RUNNING</pre>
 <script src="_pageimg.js"></script>
 <script>
@@ -6,16 +6,20 @@
   const out = document.getElementById('result');
   const assert = (v, m) => { if (!v) throw Error(m); };
   try {
-    await new Promise(r => { const q = indexedDB.deleteDatabase('qb_support_reflection_images'); q.onsuccess = q.onerror = q.onblocked = r; });
+    for (const name of ['qb_support_reflection_images', 'qb_support_reflections']) {
+      await new Promise(r => { const q = indexedDB.deleteDatabase(name); q.onsuccess = q.onerror = q.onblocked = r; });
+    }
     const key = 'qb_support_reflection_images_v1:q1';
-    // An iPad that ran 0.1.33 has version 1 with one image: the upgrade keeps it and adds the new stores.
+    // An iPad that ran 0.1.33 has the old database at version 1 with one image: it is read as it is, never upgraded.
     await new Promise((resolve, reject) => {
       const open = indexedDB.open('qb_support_reflection_images', 1);
       open.onupgradeneeded = () => open.result.createObjectStore('questions');
       open.onsuccess = () => { const tx = open.result.transaction('questions', 'readwrite'); tx.objectStore('questions').put({ 'old.png': { imageDataUrl: 'data:image/png;base64,O' } }, 'qb_support_reflection_images_v1:q0'); tx.oncomplete = () => { open.result.close(); resolve(); }; };
       open.onerror = () => reject(open.error);
     });
-    assert(Object.keys(await PageImg.pageImagesGet('qb_support_reflection_images_v1:q0')).join() === 'old.png', 'v1 image kept after the upgrade');
+    assert(Object.keys(await PageImg.pageImagesGet('qb_support_reflection_images_v1:q0')).join() === 'old.png', 'v1 image read from the old database');
+    const versions = Object.fromEntries((await indexedDB.databases()).map(d => [d.name, d.version]));
+    assert(versions.qb_support_reflection_images === 1 && versions.qb_support_reflections === 1, 'old database left at version 1, new one at 1: ' + JSON.stringify(versions));
     await PageImg.pageRecordPut('q1', { questionId: 'q1', reflection: '本文', updatedAt: '2026-11-30T06:00:00.000Z' });
     assert((await PageImg.pageRecordGet('q1')).reflection === '本文' && (await PageImg.pageRecordsAll()).length === 1, 'records store');
     await PageImg.relayMarkPut('r:q1', '2026-11-30T06:00:00.000Z');
@@ -27,7 +31,7 @@
     const got = await PageImg.pageImagesGet(key);
     assert(Object.keys(got).sort().join() === 'a.png,b.png', 'both images kept: ' + Object.keys(got));
     assert(got['a.png'].imageDataUrl.length === big.length, 'a 6 MB image round-trips');
-    out.textContent = 'PASS page store: v1 upgrade keeps images, records, relay marks, two concurrent adds kept, 6 MB image';
+    out.textContent = 'PASS page store: v1 images read from the old database without an upgrade, records, relay marks, two concurrent adds kept, 6 MB image';
   } catch (error) { out.textContent = 'FAIL ' + error.stack; }
 })();
 </script>

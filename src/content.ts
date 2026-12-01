@@ -34,6 +34,7 @@ import {
 } from "./core/reflection";
 import { copyText, readCopyQuestion } from "./core/qbCopy";
 import {
+  IMAGE_NAME_TAKEN,
   pageImagesGet,
   pageImagesPut,
   pageImageStoresAll,
@@ -5313,9 +5314,8 @@ async function saveReflectionImage(
       )
     )
     .filter((value) => Number.isFinite(value));
-  const index = (indexes.length ? Math.max(...indexes) : 0) + 1;
-  const imageName = `${baseName}_reflection_${index}.png`;
-  const record: QBReflectionImageRecord = {
+  let index = (indexes.length ? Math.max(...indexes) : 0) + 1;
+  const makeRecord = (imageName: string): QBReflectionImageRecord => ({
     schemaVersion: 1,
     source: "QB_support",
     questionId: context.questionId,
@@ -5326,9 +5326,23 @@ async function saveReflectionImage(
     byteLength: bytes.byteLength,
     sha256,
     createdAt: new Date().toISOString(),
-  };
+  });
+  let imageName = `${baseName}_reflection_${index}.png`;
+  let record = makeRecord(imageName);
   if (inDb) {
-    await pageImagesPut(storageKey, imageName, record);
+    // A tab from before 0.1.36 can still add images to the old database, which this tab may not have seen when it
+    // picked the number: a taken name is refused, never replaced, so take the next one (0.1.36).
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await pageImagesPut(storageKey, imageName, record);
+        break;
+      } catch (error) {
+        if ((error as Error)?.message !== IMAGE_NAME_TAKEN || attempt >= 8) throw error;
+        index += 1;
+        imageName = `${baseName}_reflection_${index}.png`;
+        record = makeRecord(imageName);
+      }
+    }
     void relayImage(context.questionId, record);
   } else {
     await storageSet(area!, {

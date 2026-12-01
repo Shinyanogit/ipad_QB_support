@@ -1,0 +1,25 @@
+<!doctype html><meta charset="utf-8"><title>QB Support page store on a device that never ran 0.1.33 to 0.1.35 (0.1.36)</title>
+<pre id="result">RUNNING</pre>
+<script src="_pageimg.js"></script>
+<script>
+(async () => {
+  const out = document.getElementById('result');
+  const assert = (v, m) => { if (!v) throw Error(m); };
+  try {
+    for (const name of ['qb_support_reflection_images', 'qb_support_reflections']) {
+      await new Promise(r => { const q = indexedDB.deleteDatabase(name); q.onsuccess = q.onerror = q.onblocked = r; });
+    }
+    // Reads look for the old database; it must not be created empty (a 0.1.33 or 0.1.34 tab opening an empty
+    // version 1 would find no store).
+    assert(Object.keys(await PageImg.pageImagesGet('qb_support_reflection_images_v1:q1')).length === 0, 'nothing at first');
+    assert((await PageImg.pageRecordGet('q1')) === undefined && (await PageImg.relayMarkGet('r:q1')) === undefined, 'no record, no mark');
+    assert((await PageImg.pageRecordsAll()).length === 0 && (await PageImg.pageImageStoresAll()).length === 0, 'empty lists');
+    await PageImg.pageImagesPut('qb_support_reflection_images_v1:q1', 'QB_1_reflection_1.png', { sha256: 'a', imageDataUrl: 'data:image/png;base64,A' });
+    assert((await PageImg.pageImagesGet('qb_support_reflection_images_v1:q1'))['QB_1_reflection_1.png'].sha256 === 'a', 'write and read');
+    const list = (await indexedDB.databases()).map(d => d.name);
+    assert(!list.includes('qb_support_reflection_images'), 'no empty old database created: ' + JSON.stringify(list));
+    assert(list.includes('qb_support_reflections'), 'the new database exists');
+    out.textContent = 'PASS fresh device: reads and writes work, no empty old database is created';
+  } catch (error) { out.textContent = 'FAIL ' + error.stack; }
+})();
+</script>
