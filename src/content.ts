@@ -5511,16 +5511,11 @@ function buildReflectionPanel(
   const meta = document.createElement("div");
   meta.className = "qb-support-reflection-meta";
 
-  const pdfBadge = document.createElement("span");
-  pdfBadge.className = "qb-support-reflection-pdf";
-  pdfBadge.textContent = "PDF: Vital2CK";
-  pdfBadge.title = `Anki生成時の既定PDF: ${QB_REFLECTION_PDF_ID}`;
-
+  // No PDF badge and no standing "保存済み": the box shows work in progress and problems only (DESIGN_CONCEPT, 2026-12-05).
   const status = document.createElement("span");
   status.className = "qb-support-reflection-status";
-  status.textContent = saved?.reflection ? "保存済み" : "";
+  status.setAttribute("role", "status");
 
-  meta.appendChild(pdfBadge);
   meta.appendChild(status);
   head.appendChild(title);
   head.appendChild(meta);
@@ -5609,15 +5604,20 @@ function buildReflectionPanel(
   let attachmentChain: Promise<void> = Promise.resolve();
   let pendingAttachmentCount = 0;
 
+  // A success message shows for a moment and goes; errors and progress stay until the next message.
+  let statusTimer: number | null = null;
   const setStatus = (message: string, error = false) => {
     if (!container.isConnected && message !== "保存中...") return;
+    if (statusTimer !== null) { window.clearTimeout(statusTimer); statusTimer = null; }
     status.textContent = message;
     status.classList.toggle("is-error", error);
+    if (!error && (message === "保存済み" || message === "画像を添付しました")) {
+      statusTimer = window.setTimeout(() => { statusTimer = null; status.textContent = ""; }, 1600);
+    }
   };
 
   const persist = async (value: string) => {
     if (value === lastSavedText) {
-      setStatus(value ? "保存済み" : "");
       return;
     }
     try {

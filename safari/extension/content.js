@@ -5862,14 +5862,9 @@ ${serializeReflectionList(nested, depth + 1)}`;
     title.textContent = "\u632F\u308A\u8FD4\u308A";
     const meta = document.createElement("div");
     meta.className = "qb-support-reflection-meta";
-    const pdfBadge = document.createElement("span");
-    pdfBadge.className = "qb-support-reflection-pdf";
-    pdfBadge.textContent = "PDF: Vital2CK";
-    pdfBadge.title = `Anki\u751F\u6210\u6642\u306E\u65E2\u5B9APDF: ${QB_REFLECTION_PDF_ID}`;
     const status = document.createElement("span");
     status.className = "qb-support-reflection-status";
-    status.textContent = saved?.reflection ? "\u4FDD\u5B58\u6E08\u307F" : "";
-    meta.appendChild(pdfBadge);
+    status.setAttribute("role", "status");
     meta.appendChild(status);
     head.appendChild(title);
     head.appendChild(meta);
@@ -5944,14 +5939,24 @@ ${serializeReflectionList(nested, depth + 1)}`;
     let lastSavedText = saved?.reflection ?? "";
     let attachmentChain = Promise.resolve();
     let pendingAttachmentCount = 0;
+    let statusTimer = null;
     const setStatus2 = (message, error = false) => {
       if (!container.isConnected && message !== "\u4FDD\u5B58\u4E2D...") return;
+      if (statusTimer !== null) {
+        window.clearTimeout(statusTimer);
+        statusTimer = null;
+      }
       status.textContent = message;
       status.classList.toggle("is-error", error);
+      if (!error && (message === "\u4FDD\u5B58\u6E08\u307F" || message === "\u753B\u50CF\u3092\u6DFB\u4ED8\u3057\u307E\u3057\u305F")) {
+        statusTimer = window.setTimeout(() => {
+          statusTimer = null;
+          status.textContent = "";
+        }, 1600);
+      }
     };
     const persist = async (value) => {
       if (value === lastSavedText) {
-        setStatus2(value ? "\u4FDD\u5B58\u6E08\u307F" : "");
         return;
       }
       try {
