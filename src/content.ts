@@ -313,7 +313,7 @@ function attachMoshiShortcutHandlers() {
     (event) => {
       if (!settings.shortcutsEnabled) return;
       const isTyping =
-        isTypingTarget(event.target) || isTypingTarget(document.activeElement);
+        isTypingTarget(event.target) || isTypingTarget(document.activeElement) || isTypingDeep(event);
       if (isTyping || event.isComposing) return;
 
       const eventBaseKey = getEventBaseKey(event);
@@ -6033,7 +6033,7 @@ function attachEventHandlers() {
       }
       if (!settings.shortcutsEnabled) return;
       const isTyping =
-        isTypingTarget(event.target) || isTypingTarget(document.activeElement);
+        isTypingTarget(event.target) || isTypingTarget(document.activeElement) || isTypingDeep(event);
       if (event.isComposing && isTyping) return;
       const eventBaseKey = getEventBaseKey(event);
       const key = normalizeKey(event.key);
@@ -6542,6 +6542,17 @@ function consumeShortcutEvent(event: KeyboardEvent) {
   event.preventDefault();
   event.stopPropagation();
   event.stopImmediatePropagation();
+}
+
+// Typing in a text field inside a shadow root (UW Support's chat dock): the event target and document.activeElement are
+// the shadow host, so the field must be found through the event path and the focused element chain (2026-12-06).
+function isTypingDeep(event: Event): boolean {
+  const first = event.composedPath?.()[0] ?? null;
+  if (first !== event.target && isTypingTarget(first)) return true;
+  let active: Element | null = document.activeElement;
+  while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+  if (active !== document.activeElement && isTypingTarget(active)) return true;
+  return Boolean((event.target as Element | null)?.closest?.("#uw-support-chat"));
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {

@@ -1477,7 +1477,7 @@ ${expl}`].filter(Boolean).join("\n\n");
       "keydown",
       (event) => {
         if (!settings.shortcutsEnabled) return;
-        const isTyping = isTypingTarget(event.target) || isTypingTarget(document.activeElement);
+        const isTyping = isTypingTarget(event.target) || isTypingTarget(document.activeElement) || isTypingDeep(event);
         if (isTyping || event.isComposing) return;
         const eventBaseKey = getEventBaseKey(event);
         const navPrevMatch = isShortcutMatch(event, settings.navPrevKey) || isShortcutMatch(event, defaultSettings.navPrevKey);
@@ -6315,7 +6315,7 @@ ${serializeReflectionList(nested, depth + 1)}`;
           });
         }
         if (!settings.shortcutsEnabled) return;
-        const isTyping = isTypingTarget(event.target) || isTypingTarget(document.activeElement);
+        const isTyping = isTypingTarget(event.target) || isTypingTarget(document.activeElement) || isTypingDeep(event);
         if (event.isComposing && isTyping) return;
         const eventBaseKey = getEventBaseKey(event);
         const key = normalizeKey(event.key);
@@ -6725,6 +6725,14 @@ ${serializeReflectionList(nested, depth + 1)}`;
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation();
+  }
+  function isTypingDeep(event) {
+    const first = event.composedPath?.()[0] ?? null;
+    if (first !== event.target && isTypingTarget(first)) return true;
+    let active = document.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    if (active !== document.activeElement && isTypingTarget(active)) return true;
+    return Boolean(event.target?.closest?.("#uw-support-chat"));
   }
   function isTypingTarget(target) {
     if (!target || !(target instanceof HTMLElement)) return false;
