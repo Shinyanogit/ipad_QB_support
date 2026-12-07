@@ -14,9 +14,10 @@
     const sha = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)), n=>n.toString(16).padStart(2,'0')).join('');
     const image = (questionId,i) => ({questionId,imageName:'QB_111A1_reflection_'+i+'.png',imageDataUrl:data,sha256:sha});
     const good = image('a',1), wrong = image('a',2), noHash = image('a',3), orphan = image('image-only',4);
+    const unhashed = image('a',5); delete unhashed.sha256;
     const legacy = {
       qb_support_reflections_v1:{a:{questionId:'a',reflection:'本文',updatedAt:'2026-12-01'}},
-      [key+'a']:{[good.imageName]:good,[wrong.imageName]:wrong,[noHash.imageName]:noHash},
+      [key+'a']:{[good.imageName]:good,[wrong.imageName]:wrong,[noHash.imageName]:noHash,[unhashed.imageName]:unhashed},
     };
     const seen = new Set();
     const open = indexedDB.open('qb_support_reflections',1);
@@ -43,13 +44,14 @@
     const src = await (await fetch('../extension/content.js')).text();
     new Function('location','globalThis',src)(new URL('https://qb.medilink-study.com/?question_id=a'),{chrome:api});
     const start = Date.now();
-    while (!seen.has(orphan.imageName) || legacy[key+'a'][good.imageName]) {
+    while (!seen.has(orphan.imageName) || legacy[key+'a'][good.imageName] || legacy[key+'a'][unhashed.imageName]) {
       if (Date.now() - start > 24000) throw Error('migration failed: '+[...seen]);
       await new Promise(r=>setTimeout(r,50));
     }
     const read = (store,k) => request(db.transaction(store).objectStore(store).get(k));
     assert((await read('questions',key+'a'))[good.imageName].imageDataUrl === data, 'confirmed PNG not read back');
     assert((await read('relay','i:a|'+good.imageName)) === sha, 'missing confirmed hash');
+    assert((await read('relay','i:a|'+unhashed.imageName)) === sha && (await read('questions',key+'a'))[unhashed.imageName]?.imageDataUrl === data, 'unhashed original not confirmed with recovered digest');
     for (const file of [wrong,noHash]) {
       assert(legacy[key+'a'][file.imageName]?.imageDataUrl === data, 'unverified old copy removed');
       assert(!(await read('relay','i:a|'+file.imageName)), 'unverified ACK stored');

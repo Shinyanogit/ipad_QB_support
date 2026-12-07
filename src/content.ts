@@ -35,6 +35,7 @@ import {
 import { copyText, readCopyQuestion } from "./core/qbCopy";
 import {
   IMAGE_NAME_TAKEN,
+  pageCurrentImagesGet,
   pageImagesGet,
   pageImagesPut,
   pageImageStoreKeys,
@@ -4096,7 +4097,13 @@ async function backfillToMini(): Promise<void> {
     let legacy: QBReflectionImageStore = {};
     try { legacy = area ? normalizeReflectionImageStore((await withStepTimeout(storageGet(area, legacyKey), 3000, "旧保存先の画像"))?.[legacyKey]) : {}; } catch { retry = true; }
     const moved: string[] = [];
-    for (const image of Object.values(images)) {
+    for (const stored of Object.values(images)) {
+      let image = stored;
+      if (!image.sha256) {
+        // Old entries can still display a PNG without a digest. Hash its original bytes before asking for a receipt.
+        try { image = { ...stored, sha256: await sha256Hex(pngDataUrlToBytes(stored.imageDataUrl)) }; }
+        catch { failed++; continue; }
+      }
       let onMini = (await relayMarkGet(`i:${questionId}|${image.imageName}`).catch(() => undefined)) === image.sha256;
       if (!onMini) {
         onMini = await relayImage(questionId, image, true);
@@ -4104,7 +4111,7 @@ async function backfillToMini(): Promise<void> {
         await pause();
       }
       // Once the mini holds it, an image still in the full storage.local moves to the page database (read back first).
-      if (onMini && legacy[image.imageName]?.sha256 === image.sha256) {
+      if (onMini && legacy[image.imageName]?.imageDataUrl === image.imageDataUrl) {
         try {
           await pageImagesPut(legacyKey, image.imageName, image);
           const check = normalizeReflectionImageStore(await pageImagesGet(legacyKey));
@@ -4259,12 +4266,14 @@ function imagesInExtensionDb(): boolean {
 async function loadReflectionImageStore(
   questionId: string,
   onChange?: ReflectionImagesChanged,
-  requireLocalForName = false
+  onUnavailable?: () => void
 ): Promise<QBReflectionImageStore> {
   const key = getReflectionImageStorageKey(questionId);
   const area = webext.storage?.local ?? getStorageArea(false);
   const localRead = area ? storageGet(area, key).then(stored => normalizeReflectionImageStore(stored?.[key])) : Promise.resolve({});
   if (!imagesInExtensionDb()) return localRead.catch(() => ({}));
+  const incomplete = () => onUnavailable?.();
+  if (!area) incomplete();
   let old: QBReflectionImageStore = {}, background: QBReflectionImageStore = {}, page: QBReflectionImageStore = {};
   let pageOk = false, pending = true;
   const merged = () => ({ ...old, ...background, ...page });
@@ -4279,11 +4288,12 @@ async function loadReflectionImageStore(
   // Start all reads together. Display callbacks can still recover a late reply after a bounded consumer has returned.
   const readLocalImages = withStepTimeout(localRead.then(images => { old = images; notify(); }), 3000, "旧保存先の画像");
   await Promise.all([
-    requireLocalForName ? readLocalImages : readLocalImages.catch(() => undefined),
-    withStepTimeout(pageImagesGet(key, showPage).then(showPage), 3000, "画像の読み出し").catch(() => undefined),
+    readLocalImages.catch(incomplete),
+    withStepTimeout(pageImagesGet(key, showPage, onUnavailable).then(showPage), 3000, "画像の読み出し").catch(incomplete),
     withStepTimeout(sendRuntimeMessage<{ok?: boolean; store?: unknown}>({type: "QB_IMAGE_STORE_GET", key}).then(reply => {
       if (reply?.ok) { background = normalizeReflectionImageStore(reply.store); notify(); }
-    }), 1500, "旧拡張の画像").catch(() => undefined),
+      else incomplete();
+    }), 1500, "旧拡張の画像").catch(incomplete),
   ]);
   pending = false;
   notify();
@@ -5314,13 +5324,20 @@ async function saveReflectionImage(
   }
   const sha256 = await sha256Hex(bytes);
   const storageKey = getReflectionImageStorageKey(context.questionId);
-  const store = await loadReflectionImageStore(context.questionId, undefined, true);
+  let allStoresAnswered = true;
+  // Chrome replaces the whole store, so a failed read must stop its write.
+  const store = inDb
+    ? await loadReflectionImageStore(context.questionId, undefined, () => { allStoresAnswered = false; })
+    : normalizeReflectionImageStore((await storageGet(area!, storageKey))?.[storageKey]);
   const duplicate = Object.values(store).find(
     (image) => image.sha256 === sha256
   );
   if (duplicate) return duplicate;
 
-  const baseName = getReflectionImageBaseName(context);
+  // An older tab may still return an unseen numbered PNG. Keep its name free.
+  // The question prefix plus 20 hex digits also fits the UW/mini filename limit.
+  const questionName = getReflectionImageBaseName(context);
+  const baseName = allStoresAnswered ? questionName : `${questionName}_${sha256.slice(0, 20)}`;
   const indexes = Object.values(store)
     .map((image) =>
       Number(
@@ -5369,7 +5386,9 @@ async function saveReflectionImage(
     });
   }
 
-  const verified = await loadReflectionImageStore(context.questionId);
+  const verified = inDb
+    ? normalizeReflectionImageStore(await pageCurrentImagesGet(storageKey))
+    : await loadReflectionImageStore(context.questionId);
   if (
     verified[imageName]?.sha256 !== sha256 ||
     verified[imageName]?.imageDataUrl !== imageDataUrl
