@@ -911,12 +911,14 @@ ${expl}`].filter(Boolean).join("\n\n");
     return current.ready ? current.db : Promise.race([current.db, current.blocked]);
   }
   var legacy = null;
+  var legacyFallback;
   var legacyRetryAt = 0;
   function openLegacy() {
     if (legacy) return legacy;
-    if (Date.now() < legacyRetryAt) return Promise.resolve(null);
+    if (Date.now() < legacyRetryAt) return Promise.resolve(legacyFallback);
     const attempt = new Promise((resolve) => {
       let settled = false;
+      let absent = false;
       const finish = (db) => {
         if (!settled) {
           settled = true;
@@ -927,10 +929,11 @@ ${expl}`].filter(Boolean).join("\n\n");
       try {
         request = indexedDB.open(LEGACY_DB_NAME);
       } catch {
-        finish(null);
+        finish(void 0);
         return;
       }
       request.onupgradeneeded = () => {
+        absent = true;
         try {
           request.transaction?.abort();
         } catch {
@@ -948,14 +951,15 @@ ${expl}`].filter(Boolean).join("\n\n");
         }
         finish(db);
       };
-      request.onerror = () => finish(null);
-      request.onblocked = () => finish(null);
-      window.setTimeout(() => finish(null), LEGACY_WAIT_MS);
+      request.onerror = () => finish(absent ? null : void 0);
+      request.onblocked = () => finish(void 0);
+      window.setTimeout(() => finish(void 0), LEGACY_WAIT_MS);
     });
     legacy = attempt;
     attempt.then((db) => {
       if (!db && legacy === attempt) {
         legacy = null;
+        legacyFallback = db;
         legacyRetryAt = Date.now() + LEGACY_RETRY_MS;
       }
     });
@@ -984,20 +988,22 @@ ${expl}`].filter(Boolean).join("\n\n");
       request.onerror = () => reject(request.error);
     });
   }
-  async function legacyRead(storeName, read, fallback) {
+  async function legacyRead(storeName, read, fallback, onUnavailable) {
     try {
       const db = await openLegacy();
+      if (db === void 0) onUnavailable?.();
       if (!db || !db.objectStoreNames.contains(storeName)) return fallback;
       return await read(db);
     } catch {
+      onUnavailable?.();
       return fallback;
     }
   }
   async function get(storeName, key) {
     return readRequest(await openDb(), storeName, (store) => store.get(key));
   }
-  function legacyGet(storeName, key) {
-    return legacyRead(storeName, (db) => readRequest(db, storeName, (store) => store.get(key)), void 0);
+  function legacyGet(storeName, key, onUnavailable) {
+    return legacyRead(storeName, (db) => readRequest(db, storeName, (store) => store.get(key)), void 0, onUnavailable);
   }
   async function put(storeName, key, value) {
     const db = await openDb();
@@ -1020,12 +1026,15 @@ ${expl}`].filter(Boolean).join("\n\n");
     if (b === void 0) return a;
     return String(b?.updatedAt ?? "") >= String(a?.updatedAt ?? "") ? b : a;
   };
-  async function pageImagesGet(key, onCurrent) {
-    const currentRead = get(IMAGES, key).then((images) => {
+  function pageCurrentImagesGet(key) {
+    return get(IMAGES, key);
+  }
+  async function pageImagesGet(key, onCurrent, onUnavailable) {
+    const currentRead = pageCurrentImagesGet(key).then((images) => {
       if (images) onCurrent?.(images);
       return images;
     });
-    const [current2, old] = await Promise.all([currentRead, legacyGet(IMAGES, key)]);
+    const [current2, old] = await Promise.all([currentRead, legacyGet(IMAGES, key, onUnavailable)]);
     return { ...old ?? {}, ...current2 ?? {} };
   }
   async function pageImagesPut(key, imageName, record) {
@@ -4822,7 +4831,16 @@ ${expl}`].filter(Boolean).join("\n\n");
         retry = true;
       }
       const moved = [];
-      for (const image of Object.values(images)) {
+      for (const stored of Object.values(images)) {
+        let image = stored;
+        if (!image.sha256) {
+          try {
+            image = { ...stored, sha256: await sha256Hex(pngDataUrlToBytes(stored.imageDataUrl)) };
+          } catch {
+            failed++;
+            continue;
+          }
+        }
         let onMini = await relayMarkGet(`i:${questionId}|${image.imageName}`).catch(() => void 0) === image.sha256;
         if (!onMini) {
           onMini = await relayImage(questionId, image, true);
@@ -4830,7 +4848,7 @@ ${expl}`].filter(Boolean).join("\n\n");
           else failed++;
           await pause();
         }
-        if (onMini && legacy2[image.imageName]?.sha256 === image.sha256) {
+        if (onMini && legacy2[image.imageName]?.imageDataUrl === image.imageDataUrl) {
           try {
             await pageImagesPut(legacyKey, image.imageName, image);
             const check = normalizeReflectionImageStore(await pageImagesGet(legacyKey));
@@ -4947,11 +4965,13 @@ ${expl}`].filter(Boolean).join("\n\n");
   function imagesInExtensionDb() {
     return !(getManifest()?.permissions || []).includes("unlimitedStorage");
   }
-  async function loadReflectionImageStore(questionId, onChange, requireLocalForName = false) {
+  async function loadReflectionImageStore(questionId, onChange, onUnavailable) {
     const key = getReflectionImageStorageKey(questionId);
     const area = webext.storage?.local ?? getStorageArea(false);
     const localRead = area ? storageGet(area, key).then((stored) => normalizeReflectionImageStore(stored?.[key])) : Promise.resolve({});
     if (!imagesInExtensionDb()) return localRead.catch(() => ({}));
+    const incomplete = () => onUnavailable?.();
+    if (!area) incomplete();
     let old = {}, background = {}, page = {};
     let pageOk = false, pending = true;
     const merged = () => ({ ...old, ...background, ...page });
@@ -4971,14 +4991,14 @@ ${expl}`].filter(Boolean).join("\n\n");
       notify();
     }), 3e3, "\u65E7\u4FDD\u5B58\u5148\u306E\u753B\u50CF");
     await Promise.all([
-      requireLocalForName ? readLocalImages : readLocalImages.catch(() => void 0),
-      withStepTimeout(pageImagesGet(key, showPage).then(showPage), 3e3, "\u753B\u50CF\u306E\u8AAD\u307F\u51FA\u3057").catch(() => void 0),
+      readLocalImages.catch(incomplete),
+      withStepTimeout(pageImagesGet(key, showPage, onUnavailable).then(showPage), 3e3, "\u753B\u50CF\u306E\u8AAD\u307F\u51FA\u3057").catch(incomplete),
       withStepTimeout(sendRuntimeMessage({ type: "QB_IMAGE_STORE_GET", key }).then((reply) => {
         if (reply?.ok) {
           background = normalizeReflectionImageStore(reply.store);
           notify();
-        }
-      }), 1500, "\u65E7\u62E1\u5F35\u306E\u753B\u50CF").catch(() => void 0)
+        } else incomplete();
+      }), 1500, "\u65E7\u62E1\u5F35\u306E\u753B\u50CF").catch(incomplete)
     ]);
     pending = false;
     notify();
@@ -5727,12 +5747,16 @@ ${serializeReflectionList(nested, depth + 1)}`;
     }
     const sha256 = await sha256Hex(bytes);
     const storageKey = getReflectionImageStorageKey(context.questionId);
-    const store = await loadReflectionImageStore(context.questionId, void 0, true);
+    let allStoresAnswered = true;
+    const store = inDb ? await loadReflectionImageStore(context.questionId, void 0, () => {
+      allStoresAnswered = false;
+    }) : normalizeReflectionImageStore((await storageGet(area, storageKey))?.[storageKey]);
     const duplicate = Object.values(store).find(
       (image) => image.sha256 === sha256
     );
     if (duplicate) return duplicate;
-    const baseName = getReflectionImageBaseName(context);
+    const questionName = getReflectionImageBaseName(context);
+    const baseName = allStoresAnswered ? questionName : `${questionName}_${sha256.slice(0, 20)}`;
     const indexes = Object.values(store).map(
       (image) => Number(
         image.imageName.match(
@@ -5776,7 +5800,7 @@ ${serializeReflectionList(nested, depth + 1)}`;
         }
       });
     }
-    const verified = await loadReflectionImageStore(context.questionId);
+    const verified = inDb ? normalizeReflectionImageStore(await pageCurrentImagesGet(storageKey)) : await loadReflectionImageStore(context.questionId);
     if (verified[imageName]?.sha256 !== sha256 || verified[imageName]?.imageDataUrl !== imageDataUrl) {
       throw new Error("\u753B\u50CF\u306E\u4FDD\u5B58\u78BA\u8A8D\u306B\u5931\u6557\u3057\u307E\u3057\u305F");
     }

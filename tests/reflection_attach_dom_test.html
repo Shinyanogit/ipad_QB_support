@@ -1,0 +1,138 @@
+<!doctype html><meta charset="utf-8"><title>Attach an image when older QB storage is slow</title>
+<pre id="result">RUNNING</pre>
+<main class="question-container"><div class="question-wrapper"><div class="header"><span>111A1</span></div></div>
+<p>合成設問</p><section id="resultcontent">解説</section></main>
+<script>
+// The optional local fixture server supplies the other two repositories and a temporary helper.
+async function startRelayFixture() {
+    const uwSource = async n => (await fetch('/uw/'+n)).text();
+    const events = {addListener(){}};
+    const fakeQb = new URL('https://qb.medilink-study.com/?question_id=attach-test');
+    window.UW_SUPPORT_BUILD={platform:'safari-ios',helperOrigin:'https://helper.example.test',captureOrigin:'https://capture.example.test'};
+    const local={get:async()=>({}),set:async()=>{},remove:async()=>{}};
+    window.chrome={i18n:{getUILanguage:()=> 'ja'},storage:{local,onChanged:events},runtime:{id:'uw-test',onMessage:events,getManifest:()=>({version:'1.7.94'}),getURL:x=>x}};
+    const bg=await uwSource('background.js');
+    const proxy=new Function('fetch',bg.slice(bg.indexOf('const UW_BACKGROUND_BUILD'),bg.indexOf('// ---- The day'))+';return proxyLocalJsonRequest;')((url,req)=>fetch(new URL(url).pathname,req));
+    const ack=new Set();
+    window.addEventListener('message',e=>{if(e.data?.type==='uw-support:reflection-ack'&&e.data.ok&&e.data.sha256)ack.add(e.data.sha256);});
+    window.chrome.runtime.sendMessage=(m,cb)=>{
+      let promise;
+      if(m.action==='proxyLocalJson' && ['/qb/reflection','/qb/reflection-image'].includes(m.path)){
+        promise=proxy(m,{frameId:0,url:fakeQb.href});
+      }else {
+        let resp={success:true};
+        if(m.action==='qbConnectionState')resp={success:true,trusted:true,token:'fixture'};
+        if(m.type==='siwc.status')resp={ok:true,connected:false};
+        if(m.action==='proxyLocalJson')resp={success:true,ok:true,status:200,body:{ok:true,status:'done',result:{ok:true,choices:[]}}};
+        promise=Promise.resolve(resp);
+      }
+      if(cb)promise.then(cb);return promise;
+    };
+    for(const n of ['note_search_transport.js','daily_count.js','qb_adapter.js','content.js']){
+      new Function('location',await uwSource(n))(fakeQb);
+    }
+    return ack;
+}
+
+(async () => {
+  const out = document.getElementById('result');
+  const until = async (fn, what) => {
+    const start = Date.now();
+    while (Date.now()-start < 12000) {
+      const value = await fn();
+      if (value) return value;
+      const status = document.querySelector('.qb-support-reflection-status')?.textContent || '';
+      if (/失敗|終わりませんでした/.test(status)) throw Error(status);
+      await new Promise(r=>setTimeout(r,35));
+    }
+    throw Error(what+' timed out: '+document.querySelector('.qb-support-reflection-status')?.textContent);
+  };
+  const assert = (ok, label) => { if (!ok) throw Error(label); };
+  const request = q => new Promise((res,rej)=>{ q.onsuccess=()=>res(q.result); q.onerror=()=>rej(q.error); });
+  const sha = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)), v=>v.toString(16).padStart(2,'0')).join('');
+  const id = 'attach-test', key = 'qb_support_reflection_images_v1:'+id, recordsKey = 'qb_support_reflections_v1';
+  const oldName = 'QB_111A1_reflection_1.png';
+  const params = new URLSearchParams(location.search);
+  const resume = params.has('resume');
+  const pauseStore = resume ? 'none' : params.get('slow') || 'local';
+  const readStore = (db, table, k) => request(db.transaction(table).objectStore(table).get(k));
+  try {
+    const makePng = color => { const c = document.createElement('canvas'); c.width = c.height = 4;
+      const g=c.getContext('2d'); g.fillStyle=color; g.fillRect(0,0,4,4); return c.toDataURL('image/png'); };
+    const newUrl=makePng('red'), oldUrl=makePng('blue');
+    const bytes = await (await fetch(newUrl)).arrayBuffer();
+    const old = {questionId:id,imageName:oldName,imageDataUrl:oldUrl,sha256:await sha(await (await fetch(oldUrl)).arrayBuffer())};
+    const store = {[recordsKey]:{[id]:{questionId:id,reflection:'元の本文 ![['+oldName+']]',updatedAt:'2026-12-01'}},[key]:{[oldName]:old}};
+    let heldDb, upgrade;
+    if (pauseStore === 'blocked') {
+      const req = indexedDB.open('qb_support_reflection_images',1);
+      req.onupgradeneeded = () => req.result.createObjectStore('questions');
+      heldDb = await request(req);
+      const tx = heldDb.transaction('questions','readwrite');
+      tx.objectStore('questions').put(store[key],key);
+      await new Promise((resolve,reject) => { tx.oncomplete=resolve; tx.onabort=reject; });
+      const queued = indexedDB.open('qb_support_reflection_images',2);
+      upgrade = request(queued);
+      await new Promise(resolve => { queued.onblocked=resolve; });
+    }
+    let release;
+    const gate=new Promise(resolve=>{release=resolve;});
+    const api={storage:{local:{get:async k=>{
+      if(k===key && pauseStore==='local') await gate;
+      return {[k]:k===key && (pauseStore==='background' || pauseStore==='blocked') ? {} : store[k]};
+    },set:async patch=>Object.assign(store,patch)}},runtime:{id:'qb-fixture',getManifest:()=>({permissions:['storage']}),
+      onMessage:{addListener(){}},sendMessage:async m=>{
+        if(m.type==='QB_IMAGE_STORE_GET' && pauseStore==='background') await gate;
+        return {ok:true,store:pauseStore==='background' ? store[key] : {}};
+      }}};
+    const receipts = params.has('relay') ? await startRelayFixture() : null;
+    const src=await (await fetch('../extension/content.js')).text();
+    new Function('location','globalThis',src)(new URL('https://qb.medilink-study.com/?question_id='+id),{chrome:api});
+    const panel='#qb-support-reflection';
+    if (resume) {
+      const db = await request(indexedDB.open('qb_support_reflections'));
+      const saved = await readStore(db,'questions',key);
+      const match = Object.values(saved || {}).find(image=>image.imageDataUrl===newUrl);
+      assert(match?.sha256===await sha(bytes),'original attachment missing after restart');
+      const text = (await readStore(db,'records',id))?.reflection || '';
+      assert(text.includes(match.imageName) && text.includes(oldName),'saved text lost a marker after restart');
+      await until(()=>[newUrl,oldUrl].every(url=>[...document.querySelectorAll(panel+' [data-image-name] img')].some(img=>img.src===url)),'both thumbnails after restart');
+      db.close();
+      out.textContent='PASS both original PNGs and persisted text restored by a fresh WebKit process';
+      return;
+    }
+    const input=await until(()=>document.querySelector(panel+' input[type=file]'),'file input');
+    const attach=()=>{
+      const dt=new DataTransfer(); dt.items.add(new File([bytes],'new.png',{type:'image/png'}));
+      input.files=dt.files; input.dispatchEvent(new Event('change',{bubbles:true}));
+    };
+    attach();
+    const img=await until(()=>[...document.querySelectorAll(panel+' [data-image-name] img')].find(x=>x.src===newUrl),'new PNG');
+    const name=img.closest('[data-image-name]').dataset.imageName;
+    if (pauseStore==='none') assert(name==='QB_111A1_reflection_2.png','ordinary numbered filename changed');
+    assert(name!==oldName && /^QB_[A-Za-z0-9_-]{1,120}_reflection_\d{1,4}\.png$/.test(name),'name conflicts with old PNG or relay format');
+    const db=await request(indexedDB.open('qb_support_reflections'));
+    const data=(await readStore(db,'questions',key))[name];
+    assert(data.sha256===await sha(bytes) && data.imageDataUrl===newUrl,'committed file bytes');
+    await until(async()=>{const r=await readStore(db,'records',id);return r?.reflection.includes(name) && r.reflection.includes(oldName);},'both markers committed');
+    release();
+    if (heldDb) {
+      heldDb.close();
+      const recovered = await upgrade;
+      assert((await readStore(recovered,'questions',key))[oldName]?.imageDataUrl===oldUrl,'old DB was overwritten');
+      recovered.close();
+    } else {
+      await until(()=>[...document.querySelectorAll(panel+' [data-image-name] img')].some(x=>x.src===oldUrl),'old PNG after recovery');
+    }
+    assert(store[key][oldName].imageDataUrl===oldUrl,'legacy original overwritten');
+    const attached=await readStore(db,'questions',key);
+    assert(Object.keys(attached).length===1,'new image written more than once');
+    if (receipts) {
+      await until(()=>receipts.has(data.sha256),'receipt from UW and helper');
+      await until(async()=>(await fetch('/__check',{method:'POST',body:JSON.stringify({name,png:newUrl})})).ok,'PNG and text on helper disk');
+    }
+    db.close();
+    out.textContent='PASS '+(receipts?'end-to-end helper receipt and disk bytes; ':'')+pauseStore+' attachment saved, both markers and both original PNGs retained, helper-compatible name';
+  } catch(e) {out.textContent='FAIL '+e.message+'\n'+e.stack;}
+})();
+</script>

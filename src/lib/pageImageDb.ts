@@ -62,38 +62,48 @@ function openDb(): Promise<IDBDatabase> {
   return current.ready ? current.db : Promise.race([current.db, current.blocked]);
 }
 
-// The old database, for reading what 0.1.33 to 0.1.35 wrote. null when it does not exist or does not answer in time.
-let legacy: Promise<IDBDatabase | null> | null = null;
+// An absent old DB has no occupied names. An unreadable DB may contain images we still need to display.
+type LegacyOpen = IDBDatabase | null | undefined; // null: absent, undefined: unreadable
+let legacy: Promise<LegacyOpen> | null = null;
+let legacyFallback: null | undefined;
 let legacyRetryAt = 0;
-function openLegacy(): Promise<IDBDatabase | null> {
+function openLegacy(): Promise<LegacyOpen> {
   if (legacy) return legacy;
-  if (Date.now() < legacyRetryAt) return Promise.resolve(null);
-  const attempt = new Promise<IDBDatabase | null>((resolve) => {
+  if (Date.now() < legacyRetryAt) return Promise.resolve(legacyFallback);
+  const attempt = new Promise<LegacyOpen>((resolve) => {
     let settled = false;
-    const finish = (db: IDBDatabase | null) => { if (!settled) { settled = true; resolve(db); } };
+    let absent = false;
+    const finish = (db: LegacyOpen) => { if (!settled) { settled = true; resolve(db); } };
     let request: IDBOpenDBRequest;
     try {
       request = indexedDB.open(LEGACY_DB_NAME);
     } catch {
-      finish(null);
+      finish(undefined);
       return;
     }
     // No version: an existing database opens as it is. An upgrade here means it did not exist; abort, so this
     // never creates an empty one that a 0.1.33 or 0.1.34 tab would then open without its store.
-    request.onupgradeneeded = () => { try { request.transaction?.abort(); } catch { /* reported by onerror */ } };
+    request.onupgradeneeded = () => {
+      absent = true;
+      try { request.transaction?.abort(); } catch { /* reported by onerror */ }
+    };
     request.onsuccess = () => {
       const db = request.result;
       db.onversionchange = () => { db.close(); if (legacy === attempt) legacy = null; };
       if (settled) { db.close(); return; } // Answered after the wait: do not keep a connection nobody uses.
       finish(db);
     };
-    request.onerror = () => finish(null);
-    request.onblocked = () => finish(null);
-    window.setTimeout(() => finish(null), LEGACY_WAIT_MS);
+    request.onerror = () => finish(absent ? null : undefined);
+    request.onblocked = () => finish(undefined);
+    window.setTimeout(() => finish(undefined), LEGACY_WAIT_MS);
   });
   legacy = attempt;
   attempt.then((db) => {
-    if (!db && legacy === attempt) { legacy = null; legacyRetryAt = Date.now() + LEGACY_RETRY_MS; }
+    if (!db && legacy === attempt) {
+      legacy = null;
+      legacyFallback = db;
+      legacyRetryAt = Date.now() + LEGACY_RETRY_MS;
+    }
   });
   return attempt;
 }
@@ -121,12 +131,14 @@ function cursorAll<T>(db: IDBDatabase, storeName: string): Promise<Array<[string
 }
 
 // A read of the old database never fails the caller and never waits past LEGACY_WAIT_MS for the open.
-async function legacyRead<T>(storeName: string, read: (db: IDBDatabase) => Promise<T>, fallback: T): Promise<T> {
+async function legacyRead<T>(storeName: string, read: (db: IDBDatabase) => Promise<T>, fallback: T, onUnavailable?: () => void): Promise<T> {
   try {
     const db = await openLegacy();
+    if (db === undefined) onUnavailable?.();
     if (!db || !db.objectStoreNames.contains(storeName)) return fallback;
     return await read(db);
   } catch {
+    onUnavailable?.();
     return fallback;
   }
 }
@@ -134,8 +146,8 @@ async function legacyRead<T>(storeName: string, read: (db: IDBDatabase) => Promi
 async function get<T>(storeName: string, key: string): Promise<T | undefined> {
   return readRequest<T | undefined>(await openDb(), storeName, (store) => store.get(key));
 }
-function legacyGet<T>(storeName: string, key: string): Promise<T | undefined> {
-  return legacyRead<T | undefined>(storeName, (db) => readRequest<T | undefined>(db, storeName, (store) => store.get(key)), undefined);
+function legacyGet<T>(storeName: string, key: string, onUnavailable?: () => void): Promise<T | undefined> {
+  return legacyRead<T | undefined>(storeName, (db) => readRequest<T | undefined>(db, storeName, (store) => store.get(key)), undefined, onUnavailable);
 }
 
 async function put(storeName: string, key: string, value: unknown): Promise<void> {
@@ -164,13 +176,17 @@ const newer = <T>(a: T | undefined, b: T | undefined): T | undefined => {
   return String((b as Stamped)?.updatedAt ?? "") >= String((a as Stamped)?.updatedAt ?? "") ? b : a;
 };
 
+export function pageCurrentImagesGet(key: string): Promise<Images | undefined> {
+  return get<Images>(IMAGES, key);
+}
+
 // Both databases for one question; an image written since 0.1.36 wins over the same name in the old database.
-export async function pageImagesGet(key: string, onCurrent?: (images: Images) => void): Promise<Images> {
-  const currentRead = get<Images>(IMAGES, key).then(images => {
+export async function pageImagesGet(key: string, onCurrent?: (images: Images) => void, onUnavailable?: () => void): Promise<Images> {
+  const currentRead = pageCurrentImagesGet(key).then(images => {
     if (images) onCurrent?.(images);
     return images;
   });
-  const [current, old] = await Promise.all([currentRead, legacyGet<Images>(IMAGES, key)]);
+  const [current, old] = await Promise.all([currentRead, legacyGet<Images>(IMAGES, key, onUnavailable)]);
   return { ...(old ?? {}), ...(current ?? {}) };
 }
 
