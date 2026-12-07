@@ -165,8 +165,12 @@ const newer = <T>(a: T | undefined, b: T | undefined): T | undefined => {
 };
 
 // Both databases for one question; an image written since 0.1.36 wins over the same name in the old database.
-export async function pageImagesGet(key: string): Promise<Images> {
-  const [current, old] = await Promise.all([get<Images>(IMAGES, key), legacyGet<Images>(IMAGES, key)]);
+export async function pageImagesGet(key: string, onCurrent?: (images: Images) => void): Promise<Images> {
+  const currentRead = get<Images>(IMAGES, key).then(images => {
+    if (images) onCurrent?.(images);
+    return images;
+  });
+  const [current, old] = await Promise.all([currentRead, legacyGet<Images>(IMAGES, key)]);
   return { ...(old ?? {}), ...(current ?? {}) };
 }
 
@@ -199,8 +203,15 @@ export async function pageImagesPut(key: string, imageName: string, record: unkn
   });
 }
 
-export async function pageRecordGet<T>(questionId: string): Promise<T | undefined> {
-  const [current, old] = await Promise.all([get<T>(RECORDS, questionId), legacyGet<T>(RECORDS, questionId)]);
+export function pageCurrentRecordGet<T>(questionId: string): Promise<T | undefined> {
+  return get<T>(RECORDS, questionId);
+}
+export async function pageRecordGet<T>(questionId: string, onCurrent?: (record: T) => void): Promise<T | undefined> {
+  const currentRead = pageCurrentRecordGet<T>(questionId).then(record => {
+    if (record !== undefined) onCurrent?.(record);
+    return record;
+  });
+  const [current, old] = await Promise.all([currentRead, legacyGet<T>(RECORDS, questionId)]);
   return newer(old, current);
 }
 export function pageRecordPut(questionId: string, record: unknown): Promise<void> {
@@ -212,11 +223,10 @@ export async function pageRecordsAll<T>(): Promise<Array<[string, T]>> {
   for (const [key, value] of current) out.set(key, newer(out.get(key), value) as T);
   return [...out];
 }
-export async function pageImageStoresAll(): Promise<Array<[string, Images]>> {
-  const [current, old] = await Promise.all([all<Images>(IMAGES), legacyAll<Images>(IMAGES)]);
-  const out = new Map<string, Images>(old);
-  for (const [key, value] of current) out.set(key, { ...(out.get(key) ?? {}), ...value });
-  return [...out];
+export async function pageImageStoreKeys(): Promise<string[]> {
+  const keys = (db: IDBDatabase) => readRequest<IDBValidKey[]>(db, IMAGES, store => store.getAllKeys());
+  const [current, old] = await Promise.all([openDb().then(keys), legacyRead(IMAGES, keys, [])]);
+  return [...new Set([...current, ...old].map(String))];
 }
 // What the mini confirmed: "r:<questionId>" -> the record's updatedAt, "i:<questionId>|<imageName>" -> sha256.
 export async function relayMarkGet(key: string): Promise<string | undefined> {

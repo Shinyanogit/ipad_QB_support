@@ -15,6 +15,9 @@ const SELECTORS = {
   answerRevealButton: "#answerSection .btn",
 };
 
+// Both extensions insert controls, source excerpts and full-size images inside the question DOM.
+const SUPPORT_UI = '[id^="qb-support-"], [id^="uw-support-"], [data-qb-support-root], [data-uw-support], [data-uw-support-qb-sources], [data-uw-support-qb-soumatome], .uw-support-note-reference-inline';
+
 const QUESTION_ID_PATTERN = /\b\d{3}[A-Z]\d{1,3}\b/;
 const OPTION_LABEL_PATTERN = /^[a-g]$/;
 const FULLWIDTH_OPTION_LABEL_PATTERN = /^[ａ-ｇ]$/;
@@ -56,6 +59,7 @@ export function extractQuestionInfo(doc: Document, url: string): QuestionInfo | 
   if (container.querySelector(SELECTORS.tagFirst)) tags.push("first");
   if (container.querySelector(SELECTORS.tagCompulsory)) tags.push("compulsory");
   const imageAlts = Array.from(container.querySelectorAll<HTMLImageElement>("img[alt]"))
+    .filter(img => !isSupportElement(img))
     .map((img) => img.alt.trim())
     .filter(Boolean);
   for (const alt of imageAlts) {
@@ -307,6 +311,7 @@ function findNewUiNavigationTarget(
 function extractQuestionText(container: HTMLElement): string | null {
   const clone = container.cloneNode(true) as HTMLElement;
   const pruneSelectors = [
+    SUPPORT_UI,
     SELECTORS.options,
     SELECTORS.answerSection,
     SELECTORS.navArea,
@@ -329,7 +334,9 @@ function extractOptionTexts(container: HTMLElement): string[] {
   const options = legacyOptions.length > 0 ? legacyOptions : getNewUiOptionElements(doc);
   const results: string[] = [];
   for (const option of options) {
-    const text = normalizeSpace(option.textContent ?? "");
+    const clean = option.cloneNode(true) as HTMLElement;
+    clean.querySelectorAll(SUPPORT_UI).forEach(node => node.remove());
+    const text = normalizeSpace(clean.textContent ?? "");
     if (!text) continue;
     if (!results.includes(text)) results.push(text);
   }
@@ -341,7 +348,7 @@ function extractQuestionImageUrls(container: HTMLElement, url: string): string[]
   const results: string[] = [];
   for (const image of images) {
     const src = image.getAttribute("src") ?? "";
-    if (!src) continue;
+    if (!src || isSupportElement(image)) continue;
     if (image.closest(SELECTORS.options)) continue;
     if (image.closest(".question-footer")) continue;
     if (image.closest(".question-nav")) continue;
@@ -418,9 +425,5 @@ function isEnabled(element: HTMLElement): boolean {
 }
 
 function isSupportElement(element: HTMLElement): boolean {
-  return Boolean(
-    element.closest(
-      "#qb-support-root, #qb-support-marker, #qb-support-chat-root, [data-qb-support-root]"
-    )
-  );
+  return Boolean(element.closest(SUPPORT_UI));
 }
