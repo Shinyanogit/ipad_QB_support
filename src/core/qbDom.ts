@@ -308,24 +308,24 @@ function findNewUiNavigationTarget(
   );
 }
 
+// Preserve textContent's concatenation, but never clone or descend into injected note pages and PNGs.
+function textWithout(root: HTMLElement, excluded: string): string {
+  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+      return (node as Element).matches(excluded) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+    },
+  });
+  const chunks: string[] = [];
+  let node: Node | null;
+  while ((node = walker.nextNode())) chunks.push(node.nodeValue ?? "");
+  return normalizeSpace(chunks.join(""));
+}
+
 function extractQuestionText(container: HTMLElement): string | null {
-  const clone = container.cloneNode(true) as HTMLElement;
-  const pruneSelectors = [
-    SUPPORT_UI,
-    SELECTORS.options,
-    SELECTORS.answerSection,
-    SELECTORS.navArea,
-    ".question-nav",
-    ".question-footer",
-    ".widget-search",
-    ".widget-note",
-    ".contents__right",
-  ];
-  for (const selector of pruneSelectors) {
-    clone.querySelectorAll(selector).forEach((node) => node.remove());
-  }
-  const text = normalizeSpace(clone.textContent ?? "");
-  return text ? text.slice(0, 2400) : null;
+  const excluded = [SUPPORT_UI, SELECTORS.options, SELECTORS.answerSection, SELECTORS.navArea,
+    ".question-footer", ".widget-search", ".widget-note", ".contents__right"].join(", ");
+  return textWithout(container, excluded).slice(0, 2400) || null;
 }
 
 function extractOptionTexts(container: HTMLElement): string[] {
@@ -334,9 +334,7 @@ function extractOptionTexts(container: HTMLElement): string[] {
   const options = legacyOptions.length > 0 ? legacyOptions : getNewUiOptionElements(doc);
   const results: string[] = [];
   for (const option of options) {
-    const clean = option.cloneNode(true) as HTMLElement;
-    clean.querySelectorAll(SUPPORT_UI).forEach(node => node.remove());
-    const text = normalizeSpace(clean.textContent ?? "");
+    const text = option.querySelector(SUPPORT_UI) ? textWithout(option, SUPPORT_UI) : normalizeSpace(option.textContent ?? "");
     if (!text) continue;
     if (!results.includes(text)) results.push(text);
   }
@@ -347,8 +345,9 @@ function extractQuestionImageUrls(container: HTMLElement, url: string): string[]
   const images = Array.from(container.querySelectorAll<HTMLImageElement>("img"));
   const results: string[] = [];
   for (const image of images) {
+    if (isSupportElement(image)) continue;
     const src = image.getAttribute("src") ?? "";
-    if (!src || isSupportElement(image)) continue;
+    if (!src) continue;
     if (image.closest(SELECTORS.options)) continue;
     if (image.closest(".question-footer")) continue;
     if (image.closest(".question-nav")) continue;

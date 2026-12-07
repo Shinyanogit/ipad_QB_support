@@ -44,7 +44,7 @@
     await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = reject; });
 
     const main = document.querySelector('main');
-    const urls = [1,2,3,4].map(i => 'https://example.invalid/exam-' + i + '.png');
+    const urls = [1,2,3,4].map(i => new URL('synthetic-exam-' + i + '.png',location.href).href);
     const firstImg = main.querySelector('img'); firstImg.src = urls[0];
     for (const src of urls.slice(1)) { const img = document.createElement('img'); img.src = src; firstImg.parentNode.append(img); }
     const snapshot = () => {
@@ -57,7 +57,11 @@
     firstImg.after(notes);
     const citation = document.createElement('span'); citation.dataset.uwSupportQbSources = 'A'; citation.textContent = '出典の説明';
     main.querySelector('li').append(citation);
-    assert(JSON.stringify(snapshot()) === JSON.stringify(clean) && clean.imageUrls.join() === urls.join(), 'extension content leaked into snapshot');
+    const clone = Element.prototype.cloneNode;
+    Element.prototype.cloneNode = () => { throw Error('snapshot cloned the question or a note image'); };
+    try {
+      assert(JSON.stringify(snapshot()) === JSON.stringify(clean) && clean.imageUrls.join() === urls.join(), 'extension content leaked into snapshot');
+    } finally { Element.prototype.cloneNode = clone; }
 
     const oldText = deferred(), oldImages = deferred(), bg = deferred(), unreadText = deferred();
     let readText = oldText, mirrorWrites = 0;

@@ -250,24 +250,30 @@
       (a, b) => normalizeSpace(a.textContent ?? "").length - normalizeSpace(b.textContent ?? "").length
     )[0] ?? null;
   }
+  function textWithout(root2, excluded) {
+    const walker = root2.ownerDocument.createTreeWalker(root2, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node2) {
+        if (node2.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+        return node2.matches(excluded) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+      }
+    });
+    const chunks = [];
+    let node;
+    while (node = walker.nextNode()) chunks.push(node.nodeValue ?? "");
+    return normalizeSpace(chunks.join(""));
+  }
   function extractQuestionText(container) {
-    const clone = container.cloneNode(true);
-    const pruneSelectors = [
+    const excluded = [
       SUPPORT_UI,
       SELECTORS.options,
       SELECTORS.answerSection,
       SELECTORS.navArea,
-      ".question-nav",
       ".question-footer",
       ".widget-search",
       ".widget-note",
       ".contents__right"
-    ];
-    for (const selector of pruneSelectors) {
-      clone.querySelectorAll(selector).forEach((node) => node.remove());
-    }
-    const text = normalizeSpace(clone.textContent ?? "");
-    return text ? text.slice(0, 2400) : null;
+    ].join(", ");
+    return textWithout(container, excluded).slice(0, 2400) || null;
   }
   function extractOptionTexts(container) {
     const doc = container.ownerDocument;
@@ -275,9 +281,7 @@
     const options2 = legacyOptions.length > 0 ? legacyOptions : getNewUiOptionElements(doc);
     const results = [];
     for (const option of options2) {
-      const clean = option.cloneNode(true);
-      clean.querySelectorAll(SUPPORT_UI).forEach((node) => node.remove());
-      const text = normalizeSpace(clean.textContent ?? "");
+      const text = option.querySelector(SUPPORT_UI) ? textWithout(option, SUPPORT_UI) : normalizeSpace(option.textContent ?? "");
       if (!text) continue;
       if (!results.includes(text)) results.push(text);
     }
@@ -287,8 +291,9 @@
     const images = Array.from(container.querySelectorAll("img"));
     const results = [];
     for (const image of images) {
+      if (isSupportElement(image)) continue;
       const src = image.getAttribute("src") ?? "";
-      if (!src || isSupportElement(image)) continue;
+      if (!src) continue;
       if (image.closest(SELECTORS.options)) continue;
       if (image.closest(".question-footer")) continue;
       if (image.closest(".question-nav")) continue;
@@ -4774,7 +4779,7 @@ ${expl}`].filter(Boolean).join("\n\n");
       sha256: image.sha256,
       backfill
     });
-    if (!ack?.ok || ack.sha256 && ack.sha256 !== image.sha256) return false;
+    if (!ack?.ok || ack.sha256 !== image.sha256) return false;
     await relayMarkPut(`i:${questionId}|${image.imageName}`, image.sha256).catch(() => void 0);
     return true;
   }

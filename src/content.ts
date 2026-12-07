@@ -4060,7 +4060,7 @@ async function relayImage(questionId: string, image: QBReflectionImageRecord, ba
   const ack = await relayToMini("qb-support:reflection-image", {
     questionId, imageName: image.imageName, imageDataUrl: image.imageDataUrl, sha256: image.sha256, backfill,
   });
-  if (!ack?.ok || (ack.sha256 && ack.sha256 !== image.sha256)) return false;
+  if (!ack?.ok || ack.sha256 !== image.sha256) return false;
   await relayMarkPut(`i:${questionId}|${image.imageName}`, image.sha256).catch(() => undefined);
   return true;
 }
