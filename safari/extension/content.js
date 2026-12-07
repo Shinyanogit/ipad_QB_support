@@ -1,5 +1,42 @@
 "use strict";
 (() => {
+  // src/core/chatFallback.ts
+  var FALLBACK_MODEL = "gpt-6.2-sol";
+  var ChatQuotaError = class extends Error {
+  };
+  function replayChat(context, history, message) {
+    return [context, ...history, { role: "user", content: message }];
+  }
+  var ChatFallback = class {
+    constructor() {
+      this.usingApi = false;
+    }
+    async send(args) {
+      let partial = false;
+      const onText = (delta) => {
+        if (!delta || !args.current()) return;
+        partial = true;
+        args.onText(delta);
+      };
+      if (!args.current()) throw new Error("\u4F1A\u8A71\u304C\u5207\u308A\u66FF\u308F\u308A\u307E\u3057\u305F");
+      if (this.usingApi) {
+        const key = args.readKey();
+        if (!key) throw new Error("\u3053\u306E\u4F1A\u8A71\u306B\u4F7F\u3046OpenAI API\u30AD\u30FC\u304C\u3042\u308A\u307E\u305B\u3093");
+        return args.api(key, FALLBACK_MODEL, onText);
+      }
+      try {
+        return await args.primary(onText);
+      } catch (error) {
+        if (!(error instanceof ChatQuotaError) || partial || !args.current()) throw error;
+        const key = args.readKey();
+        if (!key) throw error;
+        this.usingApi = true;
+        args.switched();
+        return args.api(key, FALLBACK_MODEL, onText);
+      }
+    }
+  };
+
   // src/core/qbDom.ts
   var SELECTORS = {
     container: ".question-container",
@@ -1334,7 +1371,7 @@ ${expl}`].filter(Boolean).join("\n\n");
 
   // src/content.ts
   var STORAGE_KEY = "qb_support_settings_v1";
-  var CHAT_ENABLED = false;
+  var CHAT_ENABLED = true;
   var ROOT_ID = "qb-support-root";
   var MARKER_ID = "qb-support-marker";
   var REFLECTION_CONTAINER_ID = "qb-support-reflection";
@@ -1355,7 +1392,7 @@ ${expl}`].filter(Boolean).join("\n\n");
   var CHAT_RESIZER_ID = "qb-support-chat-resizer";
   var CHAT_OVERLAY_HANDLE_ID = "qb-support-chat-overlay-handle";
   var CHAT_TEMPLATE_ID = "qb-support-chat-templates";
-  var CHAT_TOGGLE_SHORTCUT = "Ctrl+O";
+  var CHAT_TOGGLE_SHORTCUT = "Q";
   var CHAT_INPUT_TOGGLE_SHORTCUT = "Ctrl+Enter";
   var CHAT_NEW_SHORTCUT = "Ctrl+N";
   var CHAT_TEMPLATE_MAX = 5;
@@ -1415,6 +1452,8 @@ ${expl}`].filter(Boolean).join("\n\n");
   var chatResizer = null;
   var chatOverlayHandle = null;
   var chatHistory = [];
+  var chatFallback = new ChatFallback();
+  var chatQuestionId = null;
   var chatRequestPending = false;
   var chatComposing = false;
   var chatLayoutBound = false;
@@ -1982,6 +2021,7 @@ ${expl}`].filter(Boolean).join("\n\n");
         const merged = normalizeSettings({
           ...settings,
           ...remoteSettings,
+          chatApiKey: settings.chatApiKey || remoteSettings.chatApiKey || "",
           chatOpen: settings.chatOpen
         });
         await saveSettings(merged, { skipRemote: true });
@@ -2018,7 +2058,7 @@ ${expl}`].filter(Boolean).join("\n\n");
     return data.settings;
   }
   function buildRemoteSettingsPayload(current2) {
-    const { chatOpen, ...rest } = current2;
+    const { chatOpen, chatApiKey, ...rest } = current2;
     return rest;
   }
   async function syncSettingsToRemote() {
@@ -2540,7 +2580,7 @@ ${expl}`].filter(Boolean).join("\n\n");
         }
         if (titleWrap2 instanceof HTMLDivElement && !chatHeaderModelSelect) {
           chatHeaderModelSelect = createOverlaySelect(
-            CHAT_MODEL_OPTIONS.map((model) => ({ value: model, label: model })),
+            BACKEND_ALLOWED_MODELS.map((model) => ({ value: model, label: model })),
             "qb-support-chat-model-inline"
           );
           chatHeaderModelSelect.value = settings.chatModel;
@@ -2628,7 +2668,7 @@ ${expl}`].filter(Boolean).join("\n\n");
           chatApiKeyToggle.type = "checkbox";
           chatApiKeyToggle.className = "qb-support-toggle-input qb-support-chat-api-key-toggle";
           apiKeyToggleLabel2.appendChild(chatApiKeyToggle);
-          apiKeyToggleLabel2.appendChild(makeSpan("\u624B\u52D5API\u30AD\u30FC\u3092\u4F7F\u7528"));
+          apiKeyToggleLabel2.appendChild(makeSpan("\u5229\u7528\u67A0\u306B\u9054\u3057\u305F\u3089\u4FDD\u5B58\u6E08\u307FAPI\u30AD\u30FC\u3092\u4F7F\u7528"));
           apiSection2.appendChild(apiKeyToggleLabel2);
         }
         if (chatApiKeyToggle && chatApiKeyToggle.dataset.handlers !== "true") {
@@ -2726,7 +2766,7 @@ ${expl}`].filter(Boolean).join("\n\n");
     title.className = "qb-support-chat-title";
     title.textContent = "QB Chat";
     chatHeaderModelSelect = createOverlaySelect(
-      CHAT_MODEL_OPTIONS.map((model) => ({ value: model, label: model })),
+      BACKEND_ALLOWED_MODELS.map((model) => ({ value: model, label: model })),
       "qb-support-chat-model-inline"
     );
     chatHeaderModelSelect.value = settings.chatModel;
@@ -2800,7 +2840,7 @@ ${expl}`].filter(Boolean).join("\n\n");
     chatApiKeyToggle.type = "checkbox";
     chatApiKeyToggle.className = "qb-support-toggle-input qb-support-chat-api-key-toggle";
     apiKeyToggleLabel.appendChild(chatApiKeyToggle);
-    apiKeyToggleLabel.appendChild(makeSpan("\u624B\u52D5API\u30AD\u30FC\u3092\u4F7F\u7528"));
+    apiKeyToggleLabel.appendChild(makeSpan("\u5229\u7528\u67A0\u306B\u9054\u3057\u305F\u3089\u4FDD\u5B58\u6E08\u307FAPI\u30AD\u30FC\u3092\u4F7F\u7528"));
     chatApiKeyToggle.addEventListener("change", () => {
       void saveSettings({
         ...settings,
@@ -2895,6 +2935,7 @@ ${expl}`].filter(Boolean).join("\n\n");
     chatToggle.textContent = "<";
     chatToggle.setAttribute("aria-label", "\u30C1\u30E3\u30C3\u30C8\u3092\u958B\u304F");
     chatToggle.dataset.shortcut = CHAT_TOGGLE_SHORTCUT;
+    chatToggle.dataset.qbChatOwner = "1";
     chatToggle.addEventListener("click", () => {
       void saveSettings({ ...settings, chatOpen: !settings.chatOpen });
     });
@@ -2918,15 +2959,14 @@ ${expl}`].filter(Boolean).join("\n\n");
     }
     if (chatApiInput && document.activeElement !== chatApiInput) {
       const apiKeySaved = Boolean(settings.chatApiKey);
-      chatApiInput.value = apiKeySaved ? settings.chatApiKey : "";
-      chatApiInput.placeholder = apiKeySaved ? "\u4FDD\u5B58\u6E08\u307F (\u7DE8\u96C6\u53EF)" : "sk-...";
+      chatApiInput.placeholder = apiKeySaved ? "\u4FDD\u5B58\u6E08\u307F\uFF08\u5909\u66F4\u6642\u306E\u307F\u5165\u529B\uFF09" : "sk-...";
     }
     updateChatApiKeyStatus();
     if (chatApiKeyToggle) {
       chatApiKeyToggle.checked = settings.chatApiKeyEnabled;
     }
     if (chatApiKeyVisibilityButton) {
-      const hasKey = Boolean(settings.chatApiKey || chatApiInput?.value);
+      const hasKey = Boolean(chatApiInput?.value);
       if (!hasKey) chatApiKeyVisible = false;
       if (chatApiInput) {
         chatApiInput.type = chatApiKeyVisible ? "text" : "password";
@@ -2934,14 +2974,7 @@ ${expl}`].filter(Boolean).join("\n\n");
       chatApiKeyVisibilityButton.textContent = chatApiKeyVisible ? "\u975E\u8868\u793A" : "\u8868\u793A";
       chatApiKeyVisibilityButton.disabled = !hasKey;
     }
-    const backendMode = isBackendMode();
-    const modelOptions = getChatModelOptions(backendMode);
-    const resolvedModel = backendMode ? resolveBackendModel(settings.chatModel) : settings.chatModel;
-    if (backendMode && resolvedModel !== settings.chatModel) {
-      void saveSettings({ ...settings, chatModel: resolvedModel });
-    }
-    updateModelSelectOptions(chatModelInput, modelOptions, resolvedModel);
-    updateModelSelectOptions(chatHeaderModelSelect, modelOptions, resolvedModel);
+    updateChatModelControls();
   }
   function updateChatApiKeyStatus() {
     if (!chatApiKeyStatus) return;
@@ -3357,13 +3390,11 @@ ${expl}`].filter(Boolean).join("\n\n");
     updateHintQuickButton();
   }
   function createChatModelSelect() {
-    const backendMode = isBackendMode();
-    const options2 = getChatModelOptions(backendMode);
     const select = createOverlaySelect(
-      options2.map((model) => ({ value: model, label: model })),
+      BACKEND_ALLOWED_MODELS.map((model) => ({ value: model, label: model })),
       "qb-support-chat-input qb-support-chat-model"
     );
-    select.value = backendMode ? resolveBackendModel(settings.chatModel) : settings.chatModel;
+    select.value = resolveBackendModel(settings.chatModel);
     return select;
   }
   function attachChatModelHandlers() {
@@ -3417,6 +3448,7 @@ ${expl}`].filter(Boolean).join("\n\n");
     if (pendingApiKey && pendingApiKey !== settings.chatApiKey) {
       applyUpdate("chatApiKey", pendingApiKey);
     }
+    if (chatApiInput) chatApiInput.value = "";
     if (chatApiKeyToggle) {
       applyUpdate("chatApiKeyEnabled", chatApiKeyToggle.checked);
     }
@@ -3531,7 +3563,7 @@ ${expl}`].filter(Boolean).join("\n\n");
     }
   }
   function isValidApiKey(raw) {
-    return raw.startsWith("sk-pro");
+    return /^sk-\S+$/.test(raw);
   }
   function resolveBackendAuthStartUrl() {
     const base = resolveBackendBaseUrl();
@@ -3568,18 +3600,18 @@ ${expl}`].filter(Boolean).join("\n\n");
       return null;
     }
   }
-  function isBackendMode() {
-    const apiKey = settings.chatApiKey?.trim() ?? "";
-    if (apiKey && settings.chatApiKeyEnabled && isValidApiKey(apiKey)) return false;
-    if (!authProfile) return false;
-    return Boolean(resolveBackendBaseUrl());
-  }
   function resolveBackendModel(model) {
     const trimmed = typeof model === "string" ? model.trim() : "";
     return BACKEND_ALLOWED_MODELS.includes(trimmed) ? trimmed : BACKEND_DEFAULT_MODEL;
   }
-  function getChatModelOptions(backendMode) {
-    return backendMode ? BACKEND_ALLOWED_MODELS : CHAT_MODEL_OPTIONS;
+  function updateChatModelControls() {
+    const options2 = chatFallback.usingApi ? [FALLBACK_MODEL] : BACKEND_ALLOWED_MODELS;
+    const selected = chatFallback.usingApi ? FALLBACK_MODEL : resolveBackendModel(settings.chatModel);
+    for (const select of [chatModelInput, chatHeaderModelSelect]) {
+      if (!select) continue;
+      updateModelSelectOptions(select, options2, selected);
+      select.disabled = chatFallback.usingApi;
+    }
   }
   function updateModelSelectOptions(select, options2, selected) {
     if (!select) return;
@@ -3599,20 +3631,7 @@ ${expl}`].filter(Boolean).join("\n\n");
     }
   }
   async function resolveChatAuth() {
-    const apiKey = settings.chatApiKey?.trim() ?? "";
-    const apiKeyValid = apiKey ? isValidApiKey(apiKey) : false;
-    if (apiKey && settings.chatApiKeyEnabled && apiKeyValid) {
-      return { mode: "apiKey", apiKey };
-    }
-    if (!authProfile) {
-      if (apiKey && !apiKeyValid) {
-        throw new Error("API\u30AD\u30FC\u304C\u7121\u52B9\u3067\u3059\u3002Google\u3067\u30ED\u30B0\u30A4\u30F3\u3057\u3066\u304F\u3060\u3055\u3044");
-      }
-      if (apiKey) {
-        throw new Error("API\u30AD\u30FC\u3092\u6709\u52B9\u306B\u3059\u308B\u304B\u3001Google\u3067\u30ED\u30B0\u30A4\u30F3\u3057\u3066\u304F\u3060\u3055\u3044");
-      }
-      throw new Error("API\u30AD\u30FC\u3092\u8A2D\u5B9A\u3059\u308B\u304B\u3001Google\u3067\u30ED\u30B0\u30A4\u30F3\u3057\u3066\u304F\u3060\u3055\u3044");
-    }
+    if (!authProfile) throw new Error("Google\u3067\u30ED\u30B0\u30A4\u30F3\u3057\u3066\u304F\u3060\u3055\u3044");
     const backendBaseUrl = resolveBackendBaseUrl();
     if (!backendBaseUrl) {
       throw new Error("\u30D0\u30C3\u30AF\u30A8\u30F3\u30C9URL\u304C\u672A\u8A2D\u5B9A\u3067\u3059\u3002\u7BA1\u7406\u8005\u306B\u9023\u7D61\u3057\u3066\u304F\u3060\u3055\u3044");
@@ -3623,27 +3642,11 @@ ${expl}`].filter(Boolean).join("\n\n");
     }
     return { mode: "backend", backendUrl: backendBaseUrl, authToken: token };
   }
-  async function resolveChatAuthWithStatus() {
-    try {
-      return await resolveChatAuth();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn("[QB_SUPPORT][auth]", message);
-      if (isAuthPromptMessage(message)) {
-        showChatAuthPrompt(message);
-      } else {
-        setChatStatus(message, true);
-      }
-      return null;
-    }
-  }
   async function sendTemplateMessage(template) {
     if (!CHAT_ENABLED) return;
     const rawMessage = typeof template === "string" ? template : template.prompt;
     if (!rawMessage.trim()) return;
     const message = applyTemplateConstraints(rawMessage, template);
-    const auth = await resolveChatAuthWithStatus();
-    if (!auth) return;
     if (!chatInput || !chatMessagesEl) {
       ensureChatUI();
     }
@@ -3803,114 +3806,102 @@ ${expl}`].filter(Boolean).join("\n\n");
     });
   }
   async function handleChatSend() {
-    if (!chatInput || !chatMessagesEl) return;
-    if (chatRequestPending) return;
+    if (!chatInput || !chatMessagesEl || chatRequestPending) return;
     const userMessage = chatInput.value.trim();
     if (!userMessage) return;
-    const auth = await resolveChatAuthWithStatus();
-    if (!auth) return;
-    chatInput.value = "";
-    setChatStatus("", false);
-    chatHistory.push({ role: "user", content: userMessage });
-    trimChatHistory();
-    appendChatMessage("user", userMessage);
-    chatRequestPending = true;
     const requestId = createChatRequestId();
+    const session = chatFallback;
     activeChatRequestId = requestId;
-    const placeholder = appendChatMessage("assistant", "\u56DE\u7B54\u4E2D...", { pending: true });
-    const effectiveModel = auth.mode === "backend" ? resolveBackendModel(settings.chatModel) : settings.chatModel;
-    const useThinking = effectiveModel.startsWith("gpt-5");
-    let thinkingTimer = null;
-    let gotDelta = false;
+    chatRequestPending = true;
+    const current2 = () => activeChatRequestId === requestId && chatFallback === session;
+    let placeholder = null;
+    let received = "";
     try {
+      const auth = session.usingApi ? null : await resolveChatAuth();
+      if (!current2()) return;
       const snapshot = await resolveQuestionSnapshot();
-      const includeContext = !chatLastResponseId;
-      const { input, instructions } = await buildChatRequest(
-        snapshot,
-        userMessage,
-        includeContext
-      );
-      if (useThinking && placeholder) {
-        thinkingTimer = window.setTimeout(() => {
-          if (!gotDelta) {
-            setChatMessageContent(placeholder, "assistant", "thinking...");
-          }
-        }, 1200);
-      }
-      console.debug("[QB_SUPPORT][chat-send]", {
-        hasSnapshot: Boolean(snapshot),
-        history: chatHistory.length
-      });
-      const streamState = { text: "" };
-      const response = await requestChatResponseStream(
-        {
-          requestId,
-          input,
-          instructions,
-          previousResponseId: chatLastResponseId
+      if (!current2()) return;
+      if (snapshot) updateSnapshot(snapshot);
+      if (!current2()) return;
+      let context;
+      const questionContext = () => {
+        if (!snapshot) throw new Error("\u554F\u984C\u60C5\u5831\u3092\u8AAD\u307F\u8FBC\u3081\u307E\u305B\u3093\u3067\u3057\u305F\u3002\u8A2D\u554F\u306E\u8868\u793A\u5F8C\u306B\u518D\u9001\u3057\u3066\u304F\u3060\u3055\u3044");
+        return context ?? (context = buildContextInput(snapshot));
+      };
+      const instructions = buildChatInstructions();
+      const send = async (route, input, previousResponseId, model, onText) => {
+        if (!current2()) throw new Error("\u4F1A\u8A71\u304C\u5207\u308A\u66FF\u308F\u308A\u307E\u3057\u305F");
+        return requestChatResponseStream({ requestId, input, instructions, previousResponseId, model }, route, onText);
+      };
+      chatInput.value = "";
+      setChatStatus("", false);
+      appendChatMessage("user", userMessage);
+      placeholder = appendChatMessage("assistant", "\u56DE\u7B54\u4E2D...", { pending: true });
+      const backendModel = resolveBackendModel(settings.chatModel);
+      const apiLabel = `OpenAI API \xB7 ${FALLBACK_MODEL}`;
+      if (session.usingApi && placeholder) setChatMessageMeta(placeholder, apiLabel);
+      const response = await session.send({
+        current: current2,
+        primary: async (onText) => {
+          if (!auth) throw new Error("\u30ED\u30B0\u30A4\u30F3\u304C\u5FC5\u8981\u3067\u3059");
+          const input = chatLastResponseId ? [{ role: "user", content: userMessage }] : replayChat(await questionContext(), chatHistory, userMessage);
+          return send(auth, input, chatLastResponseId, backendModel, onText);
         },
-        auth,
-        (delta) => {
-          gotDelta = true;
-          if (thinkingTimer) {
-            window.clearTimeout(thinkingTimer);
-            thinkingTimer = null;
-          }
-          streamState.text += delta;
+        readKey: () => {
+          const key = settings.chatApiKey?.trim() ?? "";
+          return settings.chatApiKeyEnabled && isValidApiKey(key) ? key : "";
+        },
+        api: async (apiKey, model, onText) => {
+          const input = replayChat(await questionContext(), chatHistory, userMessage);
+          return send({ mode: "apiKey", apiKey }, input, null, model, onText);
+        },
+        switched: () => {
+          chatLastResponseId = null;
+          updateChatModelControls();
+          setChatStatus("\u5229\u7528\u67A0\u306B\u9054\u3057\u305F\u305F\u3081\u3001\u3053\u306E\u4F1A\u8A71\u3092OpenAI API\u306B\u5207\u308A\u66FF\u3048\u307E\u3057\u305F", false);
+          if (placeholder) setChatMessageMeta(placeholder, apiLabel);
+        },
+        onText: (delta) => {
+          received += delta;
           if (placeholder) {
-            setChatMessageContent(placeholder, "assistant", streamState.text || "\u56DE\u7B54\u4E2D...");
+            setChatMessageContent(placeholder, "assistant", received);
             placeholder.classList.remove("is-pending");
             scrollChatToBottom();
           }
         }
-      );
-      if (activeChatRequestId !== requestId) return;
-      const finalText = response.text || streamState.text;
+      });
+      if (!current2()) return;
+      const text = response.text || received;
       if (placeholder) {
-        setChatMessageContent(placeholder, "assistant", finalText || "\u5FDC\u7B54\u304C\u3042\u308A\u307E\u305B\u3093");
+        setChatMessageContent(placeholder, "assistant", text || "\u5FDC\u7B54\u304C\u3042\u308A\u307E\u305B\u3093");
         placeholder.classList.remove("is-pending");
-      } else if (finalText) {
-        const message = appendChatMessage("assistant", finalText);
-        if (message && response.usage) {
-          const meta = formatUsageMeta(response.usage, effectiveModel, auth.mode);
-          if (meta) {
-            setChatMessageMeta(message, meta);
-          }
-        }
+        const usage = response.usage && formatUsageMeta(
+          response.usage,
+          session.usingApi ? FALLBACK_MODEL : backendModel,
+          session.usingApi ? "apiKey" : "backend"
+        );
+        if (usage) setChatMessageMeta(placeholder, session.usingApi ? `${apiLabel} \xB7 ${usage}` : usage);
       }
-      if (placeholder && response.usage) {
-        const meta = formatUsageMeta(response.usage, effectiveModel, auth.mode);
-        if (meta) {
-          setChatMessageMeta(placeholder, meta);
-        }
-      }
-      if (finalText) {
-        chatHistory.push({ role: "assistant", content: finalText });
-        trimChatHistory();
-      }
-      if (response.responseId) {
-        chatLastResponseId = response.responseId;
-      }
+      chatHistory.push({ role: "user", content: userMessage });
+      if (text) chatHistory.push({ role: "assistant", content: text });
+      chatLastResponseId = session.usingApi ? null : response.responseId;
     } catch (error) {
-      if (activeChatRequestId !== requestId) return;
+      if (!current2()) return;
       if (placeholder) {
-        placeholder.textContent = "\u5FDC\u7B54\u306B\u5931\u6557\u3057\u307E\u3057\u305F";
+        setChatMessageContent(placeholder, "assistant", received || "\u5FDC\u7B54\u306B\u5931\u6557\u3057\u307E\u3057\u305F");
         placeholder.classList.remove("is-pending");
+        chatHistory.push({ role: "user", content: userMessage });
+        if (received) chatHistory.push({ role: "assistant", content: received });
+        chatLastResponseId = null;
       }
-      console.warn("[QB_SUPPORT][chat-error]", error);
-      setChatStatus(`\u30A8\u30E9\u30FC: ${String(error)}`, true);
+      const message = error instanceof Error ? error.message : String(error);
+      if (isAuthPromptMessage(message)) showChatAuthPrompt(message);
+      else setChatStatus(message, true);
     } finally {
-      if (thinkingTimer) window.clearTimeout(thinkingTimer);
-      if (activeChatRequestId === requestId) {
+      if (current2()) {
         chatRequestPending = false;
         activeChatRequestId = null;
       }
-    }
-  }
-  function trimChatHistory() {
-    const maxMessages = 12;
-    if (chatHistory.length > maxMessages) {
-      chatHistory = chatHistory.slice(-maxMessages);
     }
   }
   function appendChatMessage(role, content, options2) {
@@ -4116,17 +4107,6 @@ ${expl}`].filter(Boolean).join("\n\n");
     const snapshot = await requestQuestionSnapshotFromFrame(900);
     return snapshot ?? null;
   }
-  async function buildChatRequest(snapshot, userMessage, includeContext) {
-    const input = [];
-    if (includeContext) {
-      input.push(await buildContextInput(snapshot));
-    }
-    input.push({
-      role: "user",
-      content: [{ type: "input_text", text: userMessage }]
-    });
-    return { input, instructions: buildChatInstructions() };
-  }
   function buildChatInstructions() {
     const levelKey = settings.explanationLevel ?? "med-junior";
     const levelLabel = EXPLANATION_LEVEL_LABELS[levelKey] ?? levelKey;
@@ -4226,15 +4206,17 @@ ${expl}`].filter(Boolean).join("\n\n");
     });
   }
   function updateSnapshot(snapshot) {
-    const prevId = currentSnapshot?.id ?? null;
     currentSnapshot = snapshot;
-    if (prevId && snapshot.id && prevId !== snapshot.id) {
+    if (chatQuestionId && snapshot.id && chatQuestionId !== snapshot.id) {
       resetChatHistory("\u554F\u984C\u304C\u5207\u308A\u66FF\u308F\u3063\u305F\u305F\u3081\u5C65\u6B74\u3092\u30EA\u30BB\u30C3\u30C8\u3057\u307E\u3057\u305F");
     }
+    if (snapshot.id) chatQuestionId = snapshot.id;
   }
   function resetChatHistory(message = "\u554F\u984C\u304C\u5207\u308A\u66FF\u308F\u3063\u305F\u305F\u3081\u5C65\u6B74\u3092\u30EA\u30BB\u30C3\u30C8\u3057\u307E\u3057\u305F") {
     cancelActiveChatRequest();
     chatHistory = [];
+    chatFallback = new ChatFallback();
+    updateChatModelControls();
     chatLastResponseId = null;
     if (chatMessagesEl) chatMessagesEl.innerHTML = "";
     setChatStatus(message, false);
@@ -4332,7 +4314,7 @@ ${expl}`].filter(Boolean).join("\n\n");
           return;
         }
         if (payload.type === "QB_CHAT_STREAM_ERROR") {
-          finish(new Error(payload.error ?? "\u5FDC\u7B54\u306B\u5931\u6557\u3057\u307E\u3057\u305F"));
+          finish(payload.quota ? new ChatQuotaError(payload.error) : new Error(payload.error ?? "\u5FDC\u7B54\u306B\u5931\u6557\u3057\u307E\u3057\u305F"));
         }
       };
       const onDisconnect = () => {
@@ -4353,7 +4335,6 @@ ${expl}`].filter(Boolean).join("\n\n");
       }, 12e4);
       port.onMessage.addListener(onMessage);
       port.onDisconnect.addListener(onDisconnect);
-      const model = auth.mode === "backend" ? resolveBackendModel(settings.chatModel) : settings.chatModel;
       const apiKey = auth.mode === "apiKey" ? auth.apiKey ?? "" : "";
       const backendUrl = auth.mode === "backend" ? auth.backendUrl ?? "" : "";
       const authToken = auth.mode === "backend" ? auth.authToken ?? "" : "";
@@ -4364,7 +4345,7 @@ ${expl}`].filter(Boolean).join("\n\n");
           apiKey,
           backendUrl,
           authToken,
-          model,
+          model: request.model,
           input: request.input,
           instructions: request.instructions,
           previousResponseId: request.previousResponseId ?? null
@@ -6507,7 +6488,7 @@ ${serializeReflectionList(nested, depth + 1)}`;
           }
           return;
         }
-        if (CHAT_ENABLED && isShortcutMatch(event, CHAT_TOGGLE_SHORTCUT) && window === window.top) {
+        if (CHAT_ENABLED && !event.repeat && isShortcutMatch(event, CHAT_TOGGLE_SHORTCUT) && window === window.top) {
           consumeShortcutEvent(event);
           void saveSettings({ ...settings, chatOpen: !settings.chatOpen });
           return;

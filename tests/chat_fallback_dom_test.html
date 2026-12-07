@@ -1,0 +1,158 @@
+<!doctype html><meta charset="utf-8"><title>QB chat quota fallback</title>
+<main class="question-container">
+<div class="question-wrapper"><div class="header"><span>111A1</span></div></div>
+<div class="question-content"><div class="body">Context of the synthetic question.</div></div>
+<ul class="single-answer-options"><li>option alpha</li><li>option beta</li></ul>
+</main>
+<pre id="result">RUNNING</pre>
+<script>
+(async () => {
+  const assert = (value, message) => { if (!value) throw Error(message); };
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function until(fn, message) {
+    const start = performance.now();
+    while (!fn()) {
+      if (performance.now() - start > 7000) throw Error(message);
+      await sleep(15);
+    }
+    return fn();
+  }
+  function hook() {
+    const callbacks = new Set();
+    return { addListener: f => callbacks.add(f), removeListener: f => callbacks.delete(f),
+      emit: value => [...callbacks].forEach(f => f(value)) };
+  }
+  const connect = hook(), page = new URL('https://qb.medilink-study.com/?question_id=q1');
+  const profile = { uid:'fixture', email:'fixture@example.invalid' };
+  const db = { qb_support_auth_session_v1: { token:'fixture-session', profile, expiresAt: Date.now()+3600000 },
+    qb_support_settings_v1: { chatApiKey:'sk-fixture', chatApiKeyEnabled:true } };
+  const noKey = new URLSearchParams(location.search).has('noKey');
+  if (noKey) db.qb_support_settings_v1.chatApiKey='';
+  const area = { get: async key => ({[key]:db[key]}), set: async values => Object.assign(db,values) };
+  const chrome = { storage:{local:area}, runtime:{ id:'fixture', onMessage:hook(), onConnect:connect,
+    getManifest:()=>({permissions:['storage']}), sendMessage:async()=>({ok:true,store:{}}),
+    connect({name}) {
+      const sides = [0,1].map(()=>({ name,onMessage:hook(),onDisconnect:hook() }));
+      let open = true;
+      sides.forEach((p,i) => {
+        p.postMessage = m => queueMicrotask(()=>{ if (open) sides[1-i].onMessage.emit(m); });
+        p.disconnect = () => { if (open) { open=false; sides.forEach(s=>s.onDisconnect.emit()); } };
+      });
+      connect.emit(sides[1]);
+      return sides[0];
+    } } };
+  const requests = [], responses = [];
+  const json = (value, status=200) => new Response(JSON.stringify(value),{status});
+  const delta = text => ({ type:'response.output_text.delta',delta:text });
+  const complete = (id,text) => [delta(text),{type:'response.completed',response:{id}}];
+  const quota = () => json({error:'Rate limit exceeded.',reason:'daily'},429);
+  const sseQuota = {type:'response.failed',response:{error:{code:'usage_limit_reached'}}};
+  async function http(url, options={}) {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/auth/me')) return json(profile);
+    if (u.pathname.endsWith('/settings')) return json({settings:{}});
+    assert(u.pathname.endsWith('/chat/stream') || u.href==='https://api.openai.com/v1/responses','unexpected URL '+u.pathname);
+    requests.push({ api:u.hostname==='api.openai.com', body:JSON.parse(options.body), authorization:options.headers.Authorization });
+    const entry = responses.shift();
+    assert(entry,'unexpected extra request');
+    if (typeof entry==='function') return entry();
+    return new Response(entry.map(obj=>'data: '+JSON.stringify(obj)+'\r\n\r\n').join(''));
+  }
+  const q = selector => document.querySelector(selector);
+  const messages = () => [...document.querySelectorAll('.qb-support-chat-msg.is-assistant')];
+  async function send(question, ...replies) {
+    const n = messages().length, count = requests.length;
+    responses.push(...replies);
+    const field = q('.qb-support-chat-textarea'); field.value=question;
+    q('.qb-support-chat-send').click();
+    await until(()=>messages().length>n && !messages().at(-1).classList.contains('is-pending') &&
+      !['回答中...',''].includes(messages().at(-1).dataset.raw), 'send '+question+': '+q('.qb-support-chat-status')?.textContent);
+    await sleep(30);
+    assert(!responses.length && requests.length===count+replies.length,'request count '+question);
+  }
+  const reset = () => q('.qb-support-chat-new').click();
+  const failed = () => assert(messages().at(-1).dataset.raw==='応答に失敗しました','error must be visible');
+  try {
+    const withUw = new URLSearchParams(location.search).has('uw');
+    if (withUw) {
+      // Separate extension storage/runtimes with the same document, as on Safari.
+      window.chrome = {storage:{local:{get:async()=>({}),set:async()=>{}},onChanged:hook()},runtime:{
+        id:'uw-fixture', onMessage:hook(), getManifest:()=>({version:'fixture'}),
+        getURL:s=>s, sendMessage:(m,cb)=>{const result={ok:true,connected:false}; cb?.(result);return Promise.resolve(result);} },
+        i18n:{getUILanguage:()=>'ja'}};
+      window.UW_SUPPORT_BUILD = {platform:'safari-ios',helperOrigin:'https://mini.example.ts.net:19779',captureOrigin:'https://mini.example.ts.net:19778'};
+      for (const file of ['note_search_transport','daily_count','qb_adapter','content','chat_core','chat_dock']) {
+        const response = await fetch('../../UW_supporter/'+file+'.js');
+        assert(response.ok,'expected neighboring UW checkout: '+file);
+        new Function('location',await response.text())(page);
+      }
+      await until(()=>q('#uw-support-chat')?.shadowRoot?.querySelector('#chat-toggle'),'UW touch launcher');
+    }
+    for (const file of ['background','content']) {
+      const source = await (await fetch('../extension/'+file+'.js')).text();
+      new Function('location','globalThis','fetch',source)(page,{chrome},http);
+    }
+    await until(()=>q('.qb-support-chat-toggle') && q('.qb-support-chat-textarea'),'QB mount');
+    await until(()=>document.body.textContent.includes('fixture@example.invalid'),'restore login');
+    window.dispatchEvent(new KeyboardEvent('keydown',{key:'q',code:'KeyQ',bubbles:true,cancelable:true}));
+    await until(()=>q('#qb-support-chat-root').dataset.open==='true','Q shortcut');
+    if (withUw) {
+      const host=q('#uw-support-chat'), button=host.shadowRoot.querySelector('#chat-toggle');
+      assert(host.dataset.open==='false','two docks opened by Q');
+      button.click(); await until(()=>q('#qb-support-chat-root').dataset.open==='false','UW touch close QB');
+      button.click(); await until(()=>q('#qb-support-chat-root').dataset.open==='true','UW touch open QB');
+      assert(host.dataset.open==='false','two docks opened by touch');
+    }
+    assert(q('.qb-support-chat-api-key').value==='','saved key exposed in page');
+    if (noKey) {
+      await send('no saved key', quota); failed();
+      assert(requests.length===1 && !requests[0].api,'empty key must not retry');
+      q('#result').textContent='PASS no saved key on backend quota';
+      return;
+    }
+    await send('first',complete('res_one','answer one'));
+    await send('second',quota,complete('res_two','answer two'));
+    await send('third',complete('res_three','answer three'));
+    assert(requests.map(x=>Number(x.api)).join('')==='0011','backend, backend, API, API');
+    assert(requests[1].body.previous_response_id==='res_one','primary chaining');
+    for (const [i,history] of [[2,['first','answer one','second']],[3,['first','answer one','second','answer two','third']]]) {
+      const {body,authorization}=requests[i];
+      assert(authorization==='Bearer sk-fixture' && body.model==='gpt-6.2-sol' && !('previous_response_id' in body) && !body.store,'API route');
+      assert(JSON.stringify(body.input[0]).includes('Context of the synthetic question.'),'question context');
+      assert(JSON.stringify(body.input.slice(1).map(m=>m.content))===JSON.stringify(history),'ordered replay exactly once');
+    }
+    assert(messages().at(-1).textContent.includes('OpenAI API') && q('.qb-support-chat-model-inline').value==='gpt-6.2-sol','route label and model');
+    reset();
+    await send('partial',[delta('keep the partial'),sseQuota]);
+    assert(messages().at(-1).dataset.raw==='keep the partial' && !requests.at(-1).api,'partial output');
+    reset();
+    await send('generic rate limit',()=>json({error:{code:'rate_limit_exceeded'}},429)); failed();
+    await send('unauthorized',()=>json({error:'unauthorized'},401)); failed();
+    await send('network',()=>{throw Error('offline')}); failed();
+    await send('before output SSE',[sseQuota],()=>json({error:'invalid key'},401)); failed();
+    assert(requests.at(-1).api,'API error should stop at API');
+    await send('same conversation retry',complete('api_next','API again'));
+    assert(requests.at(-1).api,'sticky after API error');
+    const lastReplay = requests.at(-1).body.input.slice(1).map(m=>m.content);
+    assert(lastReplay.slice(-2).join('|')==='before output SSE|same conversation retry',
+      'a visible question survives even if the API never answered');
+    q('.question-wrapper .header span').textContent='111A2';
+    await until(()=>messages().length===0,'conversation reset after question navigation');
+    await send('new question',complete('new','new answer'));
+    assert(!requests.at(-1).api && !requests.at(-1).body.previous_response_id,'new question uses backend');
+    const toggle = q('.qb-support-chat-api-key-toggle'); toggle.checked=false;
+    toggle.dispatchEvent(new Event('change')); await sleep(50);
+    await send('disabled key',quota); failed();
+    assert(!requests.at(-1).api,'disabled key');
+    toggle.checked=true; toggle.dispatchEvent(new Event('change')); await sleep(50);
+    let release;
+    responses.push(()=>new Promise(resolve=>{release=()=>resolve(quota());}));
+    q('.qb-support-chat-textarea').value='cancelled'; q('.qb-support-chat-send').click();
+    await until(()=>release,'pending backend request');
+    const attempts=requests.length;
+    reset(); release(); await sleep(100);
+    assert(attempts===requests.length && messages().length===0,'late quota after reset');
+    q('#result').textContent='PASS Q launcher, primary chaining, quota replay, next turn, partial output, errors and question reset';
+  } catch (err) { q('#result').textContent='FAIL '+err.message+'\n'+err.stack; }
+})();
+</script>
