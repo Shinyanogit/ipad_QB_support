@@ -17,7 +17,7 @@
   - `icons/` : 拡張アイコン
 
 ## データフロー
-1. content script起動 → 設定読み込み → UI生成（`CHAT_ENABLED = false` の間はChat UI/認証/Chat handlerを初期化しない）
+1. content script起動 → 設定読み込み → UI生成（QBオンラインの親ページでQチャットを初期化）
 2. MutationObserver + URL監視で問題情報を更新
 3. `core/qbDom.ts` が問題情報/本文を抽出
 4. キーボード操作はトップ文書内の対象を優先し、対象がない旧UIのみ明示的な `input.medilink-study.com` iframeへ委譲
@@ -26,9 +26,9 @@
 7. 入力はdebounce、blur、問題切替でflushし、`storage.local` へ直列保存する
 8. paste画像はClipboardEvent内Fileを優先し、Fileがないrich HTMLでは`<img src>`をdata/blob/HTTP(S)からFile化、最後にasync Clipboard APIへフォールバックする。ファイル選択/dropを含む全画像をPNGへ正規化し、SHA-256重複排除後に問題単位の画像ストアへ保存する。保存確認後のみキャレット位置へインラインノードを挿入し、本文にはwiki-linkマーカーを保存する
 9. チャット送信時に問題スナップショット（画像含む）を生成
-10. backgroundへ `QB_CHAT_STREAM_REQUEST` を送信 → OpenAI Responses API（SSE）/backend proxy → ストリーミング応答
+10. backgroundへ `QB_CHAT_STREAM_REQUEST` を送信 → 既定はQBバックエンドのストリーミング応答。枠超過時は質問文脈と履歴を組み直して個人APIのResponsesへ送信
 11. ログインは backend `/auth/start` → Google OAuth → `/auth/callback` → `/auth/session` でセッション取得
-12. 認証済みユーザーは backend `/settings` 経由で Firestore に同期
+12. 認証済みユーザーは backend `/settings` 経由で設定を同期。新しい設定送信から個人APIキーを除外
 13. チャット表示はドックのみ（オーバーレイは使用しない）
 14. MM模試ではQB用設定パネル・Chat・iframe委譲を初期化せず、共通のストレージ・テーマ・振り返りUIと模試専用キーボードハンドラだけを起動する
 15. 模試専用ハンドラは設定済みキーを再利用し、`A`〜`G` を `.choice-cell`、左右矢印を表示中の `.btn-prev` / `.btn-next`、`S` を「解答を確認する」または「リトライ」へ直接接続する。テキスト入力中は処理しない

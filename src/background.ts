@@ -1,3 +1,4 @@
+import { ChatQuotaError, isChatQuota } from "./core/chatFallback";
 import { webext } from "./lib/webext";
 import { getImageStore, putImage } from "./lib/imageDb";
 
@@ -117,8 +118,9 @@ webext.runtime?.onConnect?.addListener((port) => {
         type: "QB_CHAT_STREAM_ERROR",
         requestId: message.requestId ?? "unknown",
         error: error.message,
+        quota: error instanceof ChatQuotaError,
       });
-    });
+    }).catch(() => { /* The content script may have closed the port. */ });
   });
 });
 
@@ -566,9 +568,9 @@ async function handleChatStream(
     model,
     instructions: instructions || undefined,
     input,
-    previous_response_id: previousResponseId ?? undefined,
+    previous_response_id: useBackend ? previousResponseId ?? undefined : undefined,
     stream: true,
-    store: true,
+    store: useBackend,
   };
   if (model === "gpt-5.2") {
     payload.temperature = 0.2;
@@ -588,8 +590,9 @@ async function handleChatStream(
   );
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`API Error: ${response.status} - ${errorText}`);
+    const body = await response.json().catch(() => null);
+    if (useBackend && isChatQuota(response.status, body)) throw new ChatQuotaError("利用枠に達しました");
+    throw new Error(`チャット接続エラー (HTTP ${response.status})`);
   }
 
   if (!response.body) throw new Error("No response stream.");
@@ -598,62 +601,52 @@ async function handleChatStream(
   let buffer = "";
   let responseId: string | null = null;
   let usage: Record<string, unknown> | null = null;
+  let complete = false;
 
-  const flush = (chunk: string, isFinal = false) => {
-    buffer += chunk;
-    const parts = buffer.split("\n\n");
-    if (!isFinal) {
-      buffer = parts.pop() ?? "";
-    } else {
-      buffer = "";
+  function event(block: string) {
+    const data = block.split(/\r?\n/).filter(line => line.startsWith("data:"))
+      .map(line => line.slice(5).trimStart()).join("\n");
+    if (!data) return;
+    if (data === "[DONE]") { complete = true; return; }
+    const payload = JSON.parse(data);
+    if (payload.type === "error" || payload.type === "response.failed" || payload.error) {
+      const status = Number(payload.status ?? payload.status_code ?? payload.error?.status ?? 0);
+      if (useBackend && isChatQuota(status, payload)) throw new ChatQuotaError("利用枠に達しました");
+      throw new Error("チャットの応答に失敗しました");
     }
-    for (const part of parts) {
-      const lines = part.split("\n");
-      const dataLines = lines
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.replace(/^data:\s?/, "").trim())
-        .filter(Boolean);
-      if (!dataLines.length) continue;
-      const data = dataLines.join("");
-      if (data === "[DONE]") {
-        port.postMessage({ type: "QB_CHAT_STREAM_DONE", requestId, responseId, usage });
-        return;
-      }
-      let payload: any;
-      try {
-        payload = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (payload?.type === "response.output_text.delta") {
-        const delta =
-          typeof payload.delta === "string"
-            ? payload.delta
-            : typeof payload.text === "string"
-            ? payload.text
-            : "";
-        if (delta) {
-          port.postMessage({ type: "QB_CHAT_STREAM_DELTA", requestId, delta });
-        }
-      }
-      if (payload?.type === "response.completed") {
-        responseId = payload.response?.id ?? payload.id ?? responseId;
-        usage = payload.response?.usage ?? payload.usage ?? usage;
-      }
-      if (payload?.type === "response.created") {
-        responseId = payload.response?.id ?? payload.id ?? responseId;
-      }
-      if (payload?.error?.message) {
-        throw new Error(payload.error.message);
+    if (payload.type === "response.incomplete") throw new Error("回答が途中で終了しました");
+    if (payload.type === "response.output_text.delta" || payload.type === "response.refusal.delta") {
+      const delta = payload.delta ?? payload.text;
+      if (typeof delta === "string" && delta) port.postMessage({ type: "QB_CHAT_STREAM_DELTA", requestId, delta });
+    }
+    if (payload.type === "response.created" || payload.type === "response.completed") {
+      responseId = payload.response?.id ?? payload.id ?? responseId;
+      if (payload.type === "response.completed") {
+        usage = payload.response?.usage ?? payload.usage ?? null;
+        complete = true;
       }
     }
-  };
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    flush(decoder.decode(value, { stream: true }));
   }
-  flush(decoder.decode(), true);
-  port.postMessage({ type: "QB_CHAT_STREAM_DONE", requestId, responseId, usage });
+
+  try {
+    while (!complete) {
+      const { value, done } = await reader.read();
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) {
+        event(frame);
+        if (complete) break;
+      }
+      if (done) {
+        if (!complete && buffer.trim()) event(buffer);
+        break;
+      }
+    }
+    if (!complete) throw new Error("回答の受信が中断されました");
+    port.postMessage({ type: "QB_CHAT_STREAM_DONE", requestId, responseId, usage });
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }

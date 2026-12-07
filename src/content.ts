@@ -1,3 +1,4 @@
+import { ChatFallback, ChatQuotaError, FALLBACK_MODEL, replayChat, type ChatHistoryTurn } from "./core/chatFallback";
 import {
   extractQuestionInfo,
   extractQuestionSnapshot,
@@ -10,7 +11,6 @@ import {
 } from "./core/qbDom";
 import {
   defaultSettings,
-  CHAT_MODEL_OPTIONS,
   DEFAULT_OPTION_KEYS,
   isShortcutMatch,
   normalizeSettings,
@@ -90,8 +90,8 @@ import {
 } from "./lib/webext";
 
 const STORAGE_KEY = "qb_support_settings_v1";
-// Temporarily disable QB Chat while keeping the implementation available for restoration.
-const CHAT_ENABLED = false;
+// The QB dock is mounted by the QB top-level entry point.
+const CHAT_ENABLED = true;
 const ROOT_ID = "qb-support-root";
 const MARKER_ID = "qb-support-marker";
 const REFLECTION_CONTAINER_ID = "qb-support-reflection";
@@ -115,7 +115,7 @@ const CHAT_DOCK_CLASS = "qb-support-chat-dock";
 const CHAT_RESIZER_ID = "qb-support-chat-resizer";
 const CHAT_OVERLAY_HANDLE_ID = "qb-support-chat-overlay-handle";
 const CHAT_TEMPLATE_ID = "qb-support-chat-templates";
-const CHAT_TOGGLE_SHORTCUT = "Ctrl+O";
+const CHAT_TOGGLE_SHORTCUT = "Q";
 const CHAT_INPUT_TOGGLE_SHORTCUT = "Ctrl+Enter";
 const CHAT_NEW_SHORTCUT = "Ctrl+N";
 const CHAT_TEMPLATE_MAX = 5;
@@ -156,10 +156,6 @@ type ReflectionLightboxElement = HTMLDivElement & {
 
 type ChatRole = "user" | "assistant" | "system";
 
-type ChatMessage = {
-  role: ChatRole;
-  content: string;
-};
 
 type ResponseInputText = {
   type: "input_text";
@@ -171,7 +167,7 @@ type ResponseInputImage = {
   image_url: string;
 };
 
-type ResponseInputItem = {
+type ResponseInputItem = ChatHistoryTurn | {
   role: "user";
   content: Array<ResponseInputText | ResponseInputImage>;
 };
@@ -221,7 +217,9 @@ let templateRemoveButton: HTMLButtonElement | null = null;
 let hintQuickButton: HTMLButtonElement | null = null;
 let chatResizer: HTMLDivElement | null = null;
 let chatOverlayHandle: HTMLButtonElement | null = null;
-let chatHistory: ChatMessage[] = [];
+let chatHistory: ChatHistoryTurn[] = [];
+let chatFallback = new ChatFallback();
+let chatQuestionId: string | null = null;
 let chatRequestPending = false;
 let chatComposing = false;
 let chatLayoutBound = false;
@@ -858,6 +856,7 @@ async function syncSettingsFromRemote() {
       const merged = normalizeSettings({
         ...settings,
         ...remoteSettings,
+        chatApiKey: settings.chatApiKey || remoteSettings.chatApiKey || "",
         chatOpen: settings.chatOpen,
       });
       await saveSettings(merged, { skipRemote: true });
@@ -896,7 +895,7 @@ async function fetchRemoteSettings(): Promise<Partial<Settings> | null> {
 }
 
 function buildRemoteSettingsPayload(current: Settings): Partial<Settings> {
-  const { chatOpen, ...rest } = current;
+  const { chatOpen, chatApiKey, ...rest } = current;
   return rest;
 }
 
@@ -1497,7 +1496,7 @@ function ensureChatUI() {
       }
       if (titleWrap instanceof HTMLDivElement && !chatHeaderModelSelect) {
         chatHeaderModelSelect = createOverlaySelect(
-          CHAT_MODEL_OPTIONS.map((model) => ({ value: model, label: model })),
+          BACKEND_ALLOWED_MODELS.map((model) => ({ value: model, label: model })),
           "qb-support-chat-model-inline"
         );
         chatHeaderModelSelect.value = settings.chatModel;
@@ -1586,7 +1585,7 @@ function ensureChatUI() {
         chatApiKeyToggle.className =
           "qb-support-toggle-input qb-support-chat-api-key-toggle";
         apiKeyToggleLabel.appendChild(chatApiKeyToggle);
-        apiKeyToggleLabel.appendChild(makeSpan("手動APIキーを使用"));
+        apiKeyToggleLabel.appendChild(makeSpan("利用枠に達したら保存済みAPIキーを使用"));
         apiSection.appendChild(apiKeyToggleLabel);
       }
       if (chatApiKeyToggle && chatApiKeyToggle.dataset.handlers !== "true") {
@@ -1691,7 +1690,7 @@ function ensureChatUI() {
   title.textContent = "QB Chat";
 
   chatHeaderModelSelect = createOverlaySelect(
-    CHAT_MODEL_OPTIONS.map((model) => ({ value: model, label: model })),
+    BACKEND_ALLOWED_MODELS.map((model) => ({ value: model, label: model })),
     "qb-support-chat-model-inline"
   );
   chatHeaderModelSelect.value = settings.chatModel;
@@ -1780,7 +1779,7 @@ function ensureChatUI() {
   chatApiKeyToggle.type = "checkbox";
   chatApiKeyToggle.className = "qb-support-toggle-input qb-support-chat-api-key-toggle";
   apiKeyToggleLabel.appendChild(chatApiKeyToggle);
-  apiKeyToggleLabel.appendChild(makeSpan("手動APIキーを使用"));
+  apiKeyToggleLabel.appendChild(makeSpan("利用枠に達したら保存済みAPIキーを使用"));
   chatApiKeyToggle.addEventListener("change", () => {
     void saveSettings({
       ...settings,
@@ -1891,6 +1890,7 @@ function ensureChatToggle() {
   chatToggle.textContent = "<";
   chatToggle.setAttribute("aria-label", "チャットを開く");
   chatToggle.dataset.shortcut = CHAT_TOGGLE_SHORTCUT;
+  chatToggle.dataset.qbChatOwner = "1";
   chatToggle.addEventListener("click", () => {
     void saveSettings({ ...settings, chatOpen: !settings.chatOpen });
   });
@@ -1916,8 +1916,7 @@ function applyChatSettings() {
 
   if (chatApiInput && document.activeElement !== chatApiInput) {
     const apiKeySaved = Boolean(settings.chatApiKey);
-    chatApiInput.value = apiKeySaved ? settings.chatApiKey : "";
-    chatApiInput.placeholder = apiKeySaved ? "保存済み (編集可)" : "sk-...";
+    chatApiInput.placeholder = apiKeySaved ? "保存済み（変更時のみ入力）" : "sk-...";
   }
 
   updateChatApiKeyStatus();
@@ -1927,7 +1926,7 @@ function applyChatSettings() {
   }
 
   if (chatApiKeyVisibilityButton) {
-    const hasKey = Boolean(settings.chatApiKey || chatApiInput?.value);
+    const hasKey = Boolean(chatApiInput?.value);
     if (!hasKey) chatApiKeyVisible = false;
     if (chatApiInput) {
       chatApiInput.type = chatApiKeyVisible ? "text" : "password";
@@ -1936,18 +1935,7 @@ function applyChatSettings() {
     chatApiKeyVisibilityButton.disabled = !hasKey;
   }
 
-  const backendMode = isBackendMode();
-  const modelOptions = getChatModelOptions(backendMode);
-  const resolvedModel = backendMode
-    ? resolveBackendModel(settings.chatModel)
-    : settings.chatModel;
-
-  if (backendMode && resolvedModel !== settings.chatModel) {
-    void saveSettings({ ...settings, chatModel: resolvedModel });
-  }
-
-  updateModelSelectOptions(chatModelInput, modelOptions, resolvedModel);
-  updateModelSelectOptions(chatHeaderModelSelect, modelOptions, resolvedModel);
+  updateChatModelControls();
 }
 
 function updateChatApiKeyStatus() {
@@ -2419,13 +2407,11 @@ function updateChatTemplatesUI() {
 }
 
 function createChatModelSelect(): HTMLSelectElement {
-  const backendMode = isBackendMode();
-  const options = getChatModelOptions(backendMode);
   const select = createOverlaySelect(
-    options.map((model) => ({ value: model, label: model })),
+    BACKEND_ALLOWED_MODELS.map((model) => ({ value: model, label: model })),
     "qb-support-chat-input qb-support-chat-model"
   );
-  select.value = backendMode ? resolveBackendModel(settings.chatModel) : settings.chatModel;
+  select.value = resolveBackendModel(settings.chatModel);
   return select;
 }
 
@@ -2487,6 +2473,7 @@ async function commitSettingsFromPanel() {
   if (pendingApiKey && pendingApiKey !== settings.chatApiKey) {
     applyUpdate("chatApiKey", pendingApiKey);
   }
+  if (chatApiInput) chatApiInput.value = "";
 
   if (chatApiKeyToggle) {
     applyUpdate("chatApiKeyEnabled", chatApiKeyToggle.checked);
@@ -2619,7 +2606,7 @@ function resolveBackendSettingsUrl(): string | null {
 }
 
 function isValidApiKey(raw: string): boolean {
-  return raw.startsWith("sk-pro");
+  return /^sk-\S+$/.test(raw);
 }
 
 function resolveBackendAuthStartUrl(): string | null {
@@ -2659,20 +2646,19 @@ function resolveBackendAuthSessionUrl(state: string): string | null {
   }
 }
 
-function isBackendMode(): boolean {
-  const apiKey = settings.chatApiKey?.trim() ?? "";
-  if (apiKey && settings.chatApiKeyEnabled && isValidApiKey(apiKey)) return false;
-  if (!authProfile) return false;
-  return Boolean(resolveBackendBaseUrl());
-}
-
 function resolveBackendModel(model?: string | null): string {
   const trimmed = typeof model === "string" ? model.trim() : "";
   return BACKEND_ALLOWED_MODELS.includes(trimmed) ? trimmed : BACKEND_DEFAULT_MODEL;
 }
 
-function getChatModelOptions(backendMode: boolean): string[] {
-  return backendMode ? BACKEND_ALLOWED_MODELS : CHAT_MODEL_OPTIONS;
+function updateChatModelControls() {
+  const options = chatFallback.usingApi ? [FALLBACK_MODEL] : BACKEND_ALLOWED_MODELS;
+  const selected = chatFallback.usingApi ? FALLBACK_MODEL : resolveBackendModel(settings.chatModel);
+  for (const select of [chatModelInput, chatHeaderModelSelect]) {
+    if (!select) continue;
+    updateModelSelectOptions(select, options, selected);
+    select.disabled = chatFallback.usingApi;
+  }
 }
 
 function updateModelSelectOptions(
@@ -2698,22 +2684,7 @@ function updateModelSelectOptions(
 }
 
 async function resolveChatAuth(): Promise<ChatAuth> {
-  const apiKey = settings.chatApiKey?.trim() ?? "";
-  const apiKeyValid = apiKey ? isValidApiKey(apiKey) : false;
-  if (apiKey && settings.chatApiKeyEnabled && apiKeyValid) {
-    return { mode: "apiKey", apiKey };
-  }
-
-  if (!authProfile) {
-    if (apiKey && !apiKeyValid) {
-      throw new Error("APIキーが無効です。Googleでログインしてください");
-    }
-    if (apiKey) {
-      throw new Error("APIキーを有効にするか、Googleでログインしてください");
-    }
-    throw new Error("APIキーを設定するか、Googleでログインしてください");
-  }
-
+  if (!authProfile) throw new Error("Googleでログインしてください");
   const backendBaseUrl = resolveBackendBaseUrl();
   if (!backendBaseUrl) {
     throw new Error("バックエンドURLが未設定です。管理者に連絡してください");
@@ -2727,28 +2698,11 @@ async function resolveChatAuth(): Promise<ChatAuth> {
   return { mode: "backend", backendUrl: backendBaseUrl, authToken: token };
 }
 
-async function resolveChatAuthWithStatus(): Promise<ChatAuth | null> {
-  try {
-    return await resolveChatAuth();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.warn("[QB_SUPPORT][auth]", message);
-    if (isAuthPromptMessage(message)) {
-      showChatAuthPrompt(message);
-    } else {
-      setChatStatus(message, true);
-    }
-    return null;
-  }
-}
-
 async function sendTemplateMessage(template: ChatTemplateSetting | string) {
   if (!CHAT_ENABLED) return;
   const rawMessage = typeof template === "string" ? template : template.prompt;
   if (!rawMessage.trim()) return;
   const message = applyTemplateConstraints(rawMessage, template);
-  const auth = await resolveChatAuthWithStatus();
-  if (!auth) return;
   if (!chatInput || !chatMessagesEl) {
     ensureChatUI();
   }
@@ -2937,119 +2891,103 @@ function attachChatHandlers() {
 }
 
 async function handleChatSend() {
-  if (!chatInput || !chatMessagesEl) return;
-  if (chatRequestPending) return;
+  if (!chatInput || !chatMessagesEl || chatRequestPending) return;
   const userMessage = chatInput.value.trim();
   if (!userMessage) return;
-  const auth = await resolveChatAuthWithStatus();
-  if (!auth) return;
-
-  chatInput.value = "";
-  setChatStatus("", false);
-  chatHistory.push({ role: "user", content: userMessage });
-  trimChatHistory();
-  appendChatMessage("user", userMessage);
-
-  chatRequestPending = true;
   const requestId = createChatRequestId();
+  const session = chatFallback;
   activeChatRequestId = requestId;
-  const placeholder = appendChatMessage("assistant", "回答中...", { pending: true });
-  const effectiveModel =
-    auth.mode === "backend" ? resolveBackendModel(settings.chatModel) : settings.chatModel;
-  const useThinking = effectiveModel.startsWith("gpt-5");
-  let thinkingTimer: number | null = null;
-  let gotDelta = false;
-
+  chatRequestPending = true;
+  const current = () => activeChatRequestId === requestId && chatFallback === session;
+  let placeholder: HTMLDivElement | null = null;
+  let received = "";
   try {
+    // Reserve the turn before waiting on auth, the iframe, or image downloads.
+    const auth = session.usingApi ? null : await resolveChatAuth();
+    if (!current()) return;
     const snapshot = await resolveQuestionSnapshot();
-    const includeContext = !chatLastResponseId;
-    const { input, instructions } = await buildChatRequest(
-      snapshot,
-      userMessage,
-      includeContext
-    );
-    if (useThinking && placeholder) {
-      thinkingTimer = window.setTimeout(() => {
-        if (!gotDelta) {
-          setChatMessageContent(placeholder, "assistant", "thinking...");
-        }
-      }, 1200);
-    }
-    console.debug("[QB_SUPPORT][chat-send]", {
-      hasSnapshot: Boolean(snapshot),
-      history: chatHistory.length,
-    });
-    const streamState = { text: "" };
-    const response = await requestChatResponseStream(
-      {
-        requestId,
-        input,
-        instructions,
-        previousResponseId: chatLastResponseId,
+    if (!current()) return;
+    if (snapshot) updateSnapshot(snapshot);
+    if (!current()) return;
+    let context: Promise<ResponseInputItem> | undefined;
+    const questionContext = () => {
+      if (!snapshot) throw new Error("問題情報を読み込めませんでした。設問の表示後に再送してください");
+      return context ??= buildContextInput(snapshot);
+    };
+    const instructions = buildChatInstructions();
+    const send = async (route: ChatAuth, input: ResponseInputItem[], previousResponseId: string | null,
+                        model: string, onText: (text: string) => void) => {
+      if (!current()) throw new Error("会話が切り替わりました");
+      return requestChatResponseStream({ requestId, input, instructions, previousResponseId, model }, route, onText);
+    };
+    chatInput.value = "";
+    setChatStatus("", false);
+    appendChatMessage("user", userMessage);
+    placeholder = appendChatMessage("assistant", "回答中...", { pending: true });
+    const backendModel = resolveBackendModel(settings.chatModel);
+    const apiLabel = `OpenAI API · ${FALLBACK_MODEL}`;
+    if (session.usingApi && placeholder) setChatMessageMeta(placeholder, apiLabel);
+    const response = await session.send({
+      current,
+      primary: async onText => {
+        if (!auth) throw new Error("ログインが必要です");
+        const input: ResponseInputItem[] = chatLastResponseId
+          ? [{ role: "user", content: userMessage }]
+          : replayChat(await questionContext(), chatHistory, userMessage);
+        return send(auth, input, chatLastResponseId, backendModel, onText);
       },
-      auth,
-      (delta) => {
-        gotDelta = true;
-        if (thinkingTimer) {
-          window.clearTimeout(thinkingTimer);
-          thinkingTimer = null;
-        }
-        streamState.text += delta;
+      readKey: () => {
+        const key = settings.chatApiKey?.trim() ?? "";
+        return settings.chatApiKeyEnabled && isValidApiKey(key) ? key : "";
+      },
+      api: async (apiKey, model, onText) => {
+        const input = replayChat(await questionContext(), chatHistory, userMessage);
+        return send({ mode: "apiKey", apiKey }, input, null, model, onText);
+      },
+      switched: () => {
+        chatLastResponseId = null;
+        updateChatModelControls();
+        setChatStatus("利用枠に達したため、この会話をOpenAI APIに切り替えました", false);
+        if (placeholder) setChatMessageMeta(placeholder, apiLabel);
+      },
+      onText: delta => {
+        received += delta;
         if (placeholder) {
-          setChatMessageContent(placeholder, "assistant", streamState.text || "回答中...");
+          setChatMessageContent(placeholder, "assistant", received);
           placeholder.classList.remove("is-pending");
           scrollChatToBottom();
         }
-      }
-    );
-    if (activeChatRequestId !== requestId) return;
-    const finalText = response.text || streamState.text;
+      },
+    });
+    if (!current()) return;
+    const text = response.text || received;
     if (placeholder) {
-      setChatMessageContent(placeholder, "assistant", finalText || "応答がありません");
+      setChatMessageContent(placeholder, "assistant", text || "応答がありません");
       placeholder.classList.remove("is-pending");
-    } else if (finalText) {
-      const message = appendChatMessage("assistant", finalText);
-      if (message && response.usage) {
-        const meta = formatUsageMeta(response.usage, effectiveModel, auth.mode);
-        if (meta) {
-          setChatMessageMeta(message, meta);
-        }
-      }
+      const usage = response.usage && formatUsageMeta(response.usage,
+        session.usingApi ? FALLBACK_MODEL : backendModel, session.usingApi ? "apiKey" : "backend");
+      if (usage) setChatMessageMeta(placeholder, session.usingApi ? `${apiLabel} · ${usage}` : usage);
     }
-    if (placeholder && response.usage) {
-      const meta = formatUsageMeta(response.usage, effectiveModel, auth.mode);
-      if (meta) {
-        setChatMessageMeta(placeholder, meta);
-      }
-    }
-    if (finalText) {
-      chatHistory.push({ role: "assistant", content: finalText });
-      trimChatHistory();
-    }
-    if (response.responseId) {
-      chatLastResponseId = response.responseId;
-    }
+    if (text) chatHistory.push({ role: "user", content: userMessage }, { role: "assistant", content: text });
+    chatLastResponseId = session.usingApi ? null : response.responseId;
   } catch (error) {
-    if (activeChatRequestId !== requestId) return;
+    if (!current()) return;
     if (placeholder) {
-      placeholder.textContent = "応答に失敗しました";
+      setChatMessageContent(placeholder, "assistant", received || "応答に失敗しました");
       placeholder.classList.remove("is-pending");
     }
-    console.warn("[QB_SUPPORT][chat-error]", error);
-    setChatStatus(`エラー: ${String(error)}`, true);
+    if (received) {
+      chatHistory.push({ role: "user", content: userMessage }, { role: "assistant", content: received });
+      chatLastResponseId = null;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    if (isAuthPromptMessage(message)) showChatAuthPrompt(message);
+    else setChatStatus(message, true);
   } finally {
-    if (thinkingTimer) window.clearTimeout(thinkingTimer);
-    if (activeChatRequestId === requestId) {
+    if (current()) {
       chatRequestPending = false;
       activeChatRequestId = null;
     }
-  }
-}
-
-function trimChatHistory() {
-  const maxMessages = 12;
-  if (chatHistory.length > maxMessages) {
-    chatHistory = chatHistory.slice(-maxMessages);
   }
 }
 
@@ -3290,22 +3228,6 @@ async function resolveQuestionSnapshot(): Promise<QuestionSnapshot | null> {
   return snapshot ?? null;
 }
 
-async function buildChatRequest(
-  snapshot: QuestionSnapshot | null,
-  userMessage: string,
-  includeContext: boolean
-): Promise<{ input: ResponseInputItem[]; instructions: string }> {
-  const input: ResponseInputItem[] = [];
-  if (includeContext) {
-    input.push(await buildContextInput(snapshot));
-  }
-  input.push({
-    role: "user",
-    content: [{ type: "input_text", text: userMessage }],
-  });
-  return { input, instructions: buildChatInstructions() };
-}
-
 function buildChatInstructions(): string {
   const levelKey = settings.explanationLevel ?? "med-junior";
   const levelLabel = EXPLANATION_LEVEL_LABELS[levelKey] ?? levelKey;
@@ -3416,16 +3338,18 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 }
 
 function updateSnapshot(snapshot: QuestionSnapshot) {
-  const prevId = currentSnapshot?.id ?? null;
   currentSnapshot = snapshot;
-  if (prevId && snapshot.id && prevId !== snapshot.id) {
+  if (chatQuestionId && snapshot.id && chatQuestionId !== snapshot.id) {
     resetChatHistory("問題が切り替わったため履歴をリセットしました");
   }
+  if (snapshot.id) chatQuestionId = snapshot.id;
 }
 
 function resetChatHistory(message = "問題が切り替わったため履歴をリセットしました") {
   cancelActiveChatRequest();
   chatHistory = [];
+  chatFallback = new ChatFallback();
+  updateChatModelControls();
   chatLastResponseId = null;
   if (chatMessagesEl) chatMessagesEl.innerHTML = "";
   setChatStatus(message, false);
@@ -3454,6 +3378,7 @@ async function requestChatResponseStream(
     requestId: string;
     input: ResponseInputItem[];
     instructions: string;
+    model: string;
     previousResponseId: string | null;
   },
   auth: ChatAuth,
@@ -3520,6 +3445,7 @@ async function requestChatResponseStream(
         type?: string;
         requestId?: string;
         delta?: string;
+        quota?: boolean;
         error?: string;
         responseId?: string | null;
         usage?: ResponseUsage | null;
@@ -3549,7 +3475,7 @@ async function requestChatResponseStream(
         return;
       }
       if (payload.type === "QB_CHAT_STREAM_ERROR") {
-        finish(new Error(payload.error ?? "応答に失敗しました"));
+        finish(payload.quota ? new ChatQuotaError(payload.error) : new Error(payload.error ?? "応答に失敗しました"));
       }
     };
 
@@ -3574,7 +3500,6 @@ async function requestChatResponseStream(
     port.onMessage.addListener(onMessage);
     port.onDisconnect.addListener(onDisconnect);
 
-    const model = auth.mode === "backend" ? resolveBackendModel(settings.chatModel) : settings.chatModel;
     const apiKey = auth.mode === "apiKey" ? auth.apiKey ?? "" : "";
     const backendUrl = auth.mode === "backend" ? auth.backendUrl ?? "" : "";
     const authToken = auth.mode === "backend" ? auth.authToken ?? "" : "";
@@ -3585,7 +3510,7 @@ async function requestChatResponseStream(
         apiKey,
         backendUrl,
         authToken,
-        model,
+        model: request.model,
         input: request.input,
         instructions: request.instructions,
         previousResponseId: request.previousResponseId ?? null,
@@ -6214,7 +6139,7 @@ function attachEventHandlers() {
         return;
       }
 
-      if (CHAT_ENABLED && isShortcutMatch(event, CHAT_TOGGLE_SHORTCUT) && window === window.top) {
+      if (CHAT_ENABLED && !event.repeat && isShortcutMatch(event, CHAT_TOGGLE_SHORTCUT) && window === window.top) {
         consumeShortcutEvent(event);
         void saveSettings({ ...settings, chatOpen: !settings.chatOpen });
         return;

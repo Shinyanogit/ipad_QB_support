@@ -1,5 +1,16 @@
 "use strict";
 (() => {
+  // src/core/chatFallback.ts
+  function isChatQuota(status, body) {
+    if (status && status !== 429) return false;
+    if (!body || typeof body !== "object") return false;
+    const error = body.response?.error ?? body.error ?? body;
+    if (status === 429 && error === "Rate limit exceeded." && (body.reason === "daily" || body.reason === "hourly")) return true;
+    return [error?.code, error?.type, body.code, body.type].some((code) => code === "subscription_sharing_usage_limit_exceeded" || code === "usage_limit_reached");
+  }
+  var ChatQuotaError = class extends Error {
+  };
+
   // src/lib/webext.ts
   var globalApi = globalThis;
   var webext = globalApi.browser ?? globalApi.chrome ?? {};
@@ -153,8 +164,10 @@
         port.postMessage({
           type: "QB_CHAT_STREAM_ERROR",
           requestId: message.requestId ?? "unknown",
-          error: error.message
+          error: error.message,
+          quota: error instanceof ChatQuotaError
         });
+      }).catch(() => {
       });
     });
   });
@@ -447,9 +460,9 @@
       model,
       instructions: instructions || void 0,
       input,
-      previous_response_id: previousResponseId ?? void 0,
+      previous_response_id: useBackend ? previousResponseId ?? void 0 : void 0,
       stream: true,
-      store: true
+      store: useBackend
     };
     if (model === "gpt-5.2") {
       payload.temperature = 0.2;
@@ -467,8 +480,9 @@
       }
     );
     if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`API Error: ${response.status} - ${errorText}`);
+      const body = await response.json().catch(() => null);
+      if (useBackend && isChatQuota(response.status, body)) throw new ChatQuotaError("\u5229\u7528\u67A0\u306B\u9054\u3057\u307E\u3057\u305F");
+      throw new Error(`\u30C1\u30E3\u30C3\u30C8\u63A5\u7D9A\u30A8\u30E9\u30FC (HTTP ${response.status})`);
     }
     if (!response.body) throw new Error("No response stream.");
     const reader = response.body.getReader();
@@ -476,53 +490,54 @@
     let buffer = "";
     let responseId = null;
     let usage = null;
-    const flush = (chunk, isFinal = false) => {
-      buffer += chunk;
-      const parts = buffer.split("\n\n");
-      if (!isFinal) {
-        buffer = parts.pop() ?? "";
-      } else {
-        buffer = "";
+    let complete = false;
+    function event(block) {
+      const data = block.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
+      if (!data) return;
+      if (data === "[DONE]") {
+        complete = true;
+        return;
       }
-      for (const part of parts) {
-        const lines = part.split("\n");
-        const dataLines = lines.filter((line) => line.startsWith("data:")).map((line) => line.replace(/^data:\s?/, "").trim()).filter(Boolean);
-        if (!dataLines.length) continue;
-        const data = dataLines.join("");
-        if (data === "[DONE]") {
-          port.postMessage({ type: "QB_CHAT_STREAM_DONE", requestId, responseId, usage });
-          return;
-        }
-        let payload2;
-        try {
-          payload2 = JSON.parse(data);
-        } catch {
-          continue;
-        }
-        if (payload2?.type === "response.output_text.delta") {
-          const delta = typeof payload2.delta === "string" ? payload2.delta : typeof payload2.text === "string" ? payload2.text : "";
-          if (delta) {
-            port.postMessage({ type: "QB_CHAT_STREAM_DELTA", requestId, delta });
-          }
-        }
-        if (payload2?.type === "response.completed") {
-          responseId = payload2.response?.id ?? payload2.id ?? responseId;
-          usage = payload2.response?.usage ?? payload2.usage ?? usage;
-        }
-        if (payload2?.type === "response.created") {
-          responseId = payload2.response?.id ?? payload2.id ?? responseId;
-        }
-        if (payload2?.error?.message) {
-          throw new Error(payload2.error.message);
+      const payload2 = JSON.parse(data);
+      if (payload2.type === "error" || payload2.type === "response.failed" || payload2.error) {
+        const status = Number(payload2.status ?? payload2.status_code ?? payload2.error?.status ?? 0);
+        if (useBackend && isChatQuota(status, payload2)) throw new ChatQuotaError("\u5229\u7528\u67A0\u306B\u9054\u3057\u307E\u3057\u305F");
+        throw new Error("\u30C1\u30E3\u30C3\u30C8\u306E\u5FDC\u7B54\u306B\u5931\u6557\u3057\u307E\u3057\u305F");
+      }
+      if (payload2.type === "response.incomplete") throw new Error("\u56DE\u7B54\u304C\u9014\u4E2D\u3067\u7D42\u4E86\u3057\u307E\u3057\u305F");
+      if (payload2.type === "response.output_text.delta" || payload2.type === "response.refusal.delta") {
+        const delta = payload2.delta ?? payload2.text;
+        if (typeof delta === "string" && delta) port.postMessage({ type: "QB_CHAT_STREAM_DELTA", requestId, delta });
+      }
+      if (payload2.type === "response.created" || payload2.type === "response.completed") {
+        responseId = payload2.response?.id ?? payload2.id ?? responseId;
+        if (payload2.type === "response.completed") {
+          usage = payload2.response?.usage ?? payload2.usage ?? null;
+          complete = true;
         }
       }
-    };
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      flush(decoder.decode(value, { stream: true }));
     }
-    flush(decoder.decode(), true);
-    port.postMessage({ type: "QB_CHAT_STREAM_DONE", requestId, responseId, usage });
+    try {
+      while (!complete) {
+        const { value, done } = await reader.read();
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() ?? "";
+        for (const frame of frames) {
+          event(frame);
+          if (complete) break;
+        }
+        if (done) {
+          if (!complete && buffer.trim()) event(buffer);
+          break;
+        }
+      }
+      if (!complete) throw new Error("\u56DE\u7B54\u306E\u53D7\u4FE1\u304C\u4E2D\u65AD\u3055\u308C\u307E\u3057\u305F");
+      port.postMessage({ type: "QB_CHAT_STREAM_DONE", requestId, responseId, usage });
+    } finally {
+      await reader.cancel().catch(() => {
+      });
+      reader.releaseLock();
+    }
   }
 })();
