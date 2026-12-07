@@ -2,6 +2,7 @@
 
 ## 2026-12-07 — QB Support 0.1.40
 
+- [QB #3](https://github.com/Shinyanogit/ipad_QB_support/pull/3) を main にマージ済み（`ebff1336`、検証したPR先端 `450519ea`）。
 - 旧保存先が応答しないと新しいPNGの添付が失敗する問題と、遅れて届く旧PNGに同じファイル名を割り当てる問題を修正。通常時の連番を維持し、未応答時は元PNGのハッシュを使って現行DBに保存・読み戻す。旧添付にSHAがない場合も原本から計算してから中継する。
 - WebKit で添付4条件、ブラウザ再起動後の復元、QB→UW→検証用helperのHTTP中継・原本バイト一致を確認。型検査、既存テスト、両拡張の出典比較、Chrome/Safari配布JSの一致も通過。
 - 実機担当から mini の helper #4 の反映・再起動・応答・テストと、UW 1.7.94 の iPad インストール完了の報告を受領。QB 0.1.40 の実機確認は未実施。[実装判断・再現・残作業](docs/audits/2026-12-07-qb-note-page-images.md)
