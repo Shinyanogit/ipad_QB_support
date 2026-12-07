@@ -1,0 +1,78 @@
+<!doctype html><meta charset="utf-8"><title>QB source notes with UW Support</title>
+<pre id="result">RUNNING</pre>
+<main class="question-container">
+  <div class="question-wrapper"><div class="header"><span>111A1</span></div></div>
+  <div class="question-content"><div class="body">合成問題。どれか。</div></div>
+  <ul class="single-answer-options"><li><span class="ans active">a. 選択肢甲</span></li><li><span class="ans">b. 選択肢乙</span></li></ul>
+  <div id="answerSection">正解：a</div><section id="resultcontent">解説　合成問題の解説です。</section>
+</main>
+<script>
+(async () => {
+  const result = document.getElementById('result');
+  const assert = (ok, msg) => { if (!ok) throw Error(msg); };
+  const until = async (fn, label) => {
+    const start = Date.now();
+    while (!fn()) { if (Date.now() - start > 14000) throw Error(label); await new Promise(r => setTimeout(r, 30)); }
+    return fn();
+  };
+  const params = new URLSearchParams(location.search), both = params.get('mode') !== 'uw';
+  const root = new URL('../../' + (params.get('uw') || 'UW_supporter') + '/', location.href);
+  const qbSite = new URL('https://qb.medilink-study.com/?question_id=q');
+  const load = async url => { const response = await fetch(url); assert(response.ok, String(url)); return response.text(); };
+  const requests = [], issues = [];
+  const store = {};
+  const local = { get: async () => ({...store}), set: async x => Object.assign(store,x), remove: async () => {} };
+  const event = {addListener(){}};
+  const canvas = document.createElement('canvas'); canvas.width = 19; canvas.height = 13;
+  const jpeg = canvas.toDataURL('image/jpeg');
+  const pdf = { file:'Soumatome/fixture.md',line:10,endLine:12,sourceKind:'soumatome',soumatomePage:12,
+    pdfId:'Soumatome',pdfPage:1,sourceTextVerified:true,snippet:'合成の引用',heading:'C 循環器',aiReason:'根拠',
+    soumatomeRects:[[0.1,0.2,0.5,0.3]],obsidianUri:'obsidian://open?vault=fixture' };
+  const message = (m, cb) => {
+    let r = {success:true};
+    if (m.action === 'qbConnectionState') r = {success:true,trusted:true,token:'fixture'};
+    if (m.type === 'siwc.status') r = {ok:true,connected:false};
+    if (m.action === 'proxyLocalJson') {
+      requests.push(m);
+      let body = {ok:true};
+      if (m.path === '/notes/claude-search/start') body = {status:'done',result:{ok:true,corpus:m.body.corpus,corpusRevision:'fixture',choices:m.body.choiceLabels.map(label => ({label,noteStatus:'found',matches:[pdf]}))}};
+      else if (m.path === '/soumatome/page') body = {ok:true,page:m.body.page,width:m.body.width,mime:'image/jpeg',data:jpeg.split(',')[1]};
+      else if (!m.path.startsWith('/qb/')) issues.push(m.path);
+      r = {success:true,ok:true,status:200,body};
+    }
+    cb?.(r); return Promise.resolve(r);
+  };
+  try {
+    Object.defineProperty(window,'innerWidth',{value:800,configurable:true});
+    Object.defineProperty(window,'innerHeight',{value:1000,configurable:true});
+    window.chrome = {storage:{local,onChanged:event},i18n:{getUILanguage:()=> 'ja'},runtime:{
+      id:'uw-fixture',getManifest:()=>({version:'test'}),getURL:s=>s,onMessage:event,sendMessage:message}};
+    window.UW_SUPPORT_BUILD = {platform:'safari-ios',helperOrigin:'https://mini.example.ts.net:19779',captureOrigin:'https://mini.example.ts.net:19778'};
+    if (both) {
+      const qb = {storage:{local:{get:async()=>({}),set:async()=>{}}},runtime:{id:'qb-fixture',onMessage:event,
+        getManifest:()=>({permissions:['storage']}),sendMessage:async()=>({ok:true,store:{}})}};
+      new Function('location','globalThis', await load('../extension/content.js'))(qbSite,{chrome:qb});
+      await until(()=>document.querySelector('#qb-support-reflection [contenteditable=true]'),'QB real editor');
+    }
+    for (const name of ['note_search_transport.js','daily_count.js','qb_adapter.js','content.js']) {
+      new Function('location',await load(new URL(name,root)))(qbSite);
+    }
+    const panel = () => document.getElementById('uw-support-qb-soumatome');
+    const img = await until(()=>{ const img=panel()?.querySelector('img'); return img?.src === jpeg && img; },'no original page JPEG; requests '+requests.map(x=>x.path));
+    const searches = requests.filter(m=>m.path === '/notes/claude-search/start');
+    assert(searches.length===2 && searches.flatMap(m=>m.body.choiceLabels).join() === 'A,B' && document.querySelectorAll('#uw-support-qb-soumatome').length===1,'duplicate or missing choice search or panel');
+    const pages = requests.filter(m=>m.path==='/soumatome/page' && m.body.page===12);
+    assert(pages.length===1,'duplicate card page');
+    img.click();
+    await until(()=>requests.some(m=>m.path==='/soumatome/page' && m.body.page===12 && m.body.width===3840),'full-screen width');
+    await until(()=>[...document.querySelectorAll('[data-uw-viewer-page="12"] img')].some(i=>i.src===jpeg),'full-screen JPEG');
+    assert(!issues.length, 'unexpected request '+issues);
+    const body = searches.map(({body:{requestId, ...payload}}) => payload);
+    const details = {searches:searches.length,panels:1,cardWidth:pages[0].body.width,viewerWidth:3840,
+      body,caption:panel().querySelector('.uw-support-soumatome-caption')?.textContent,image:jpeg};
+    const hash = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(details)));
+    result.textContent = 'PASS '+(both?'both':'UW')+' '+Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('')+
+      ' searches=A,B panels=1 card='+pages[0].body.width+' viewer=3840';
+  } catch(e) { result.textContent='FAIL '+e.message+'\n'+e.stack+'\nroutes '+requests.map(m=>m.path); }
+})();
+</script>

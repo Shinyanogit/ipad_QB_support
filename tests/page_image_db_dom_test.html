@@ -28,6 +28,16 @@
     const big = 'data:image/png;base64,' + 'A'.repeat(6 * 1024 * 1024);
     // Two attachments at once must both stay.
     await Promise.all([PageImg.pageImagesPut(key, 'a.png', { imageDataUrl: big }), PageImg.pageImagesPut(key, 'b.png', { imageDataUrl: 'data:image/png;base64,B' })]);
+    // Inventory must not deserialize the 6 MB attachment or any legacy image body.
+    const oldCursor = IDBObjectStore.prototype.openCursor, oldGetAll = IDBObjectStore.prototype.getAll;
+    IDBObjectStore.prototype.openCursor = IDBObjectStore.prototype.getAll = () => { throw Error('image values scanned'); };
+    try {
+      const keys = await PageImg.pageImageStoreKeys();
+      assert(keys.sort().join() === [key, 'qb_support_reflection_images_v1:q0'].sort().join(), 'both databases enumerated by key');
+    } finally {
+      IDBObjectStore.prototype.openCursor = oldCursor;
+      IDBObjectStore.prototype.getAll = oldGetAll;
+    }
     const got = await PageImg.pageImagesGet(key);
     assert(Object.keys(got).sort().join() === 'a.png,b.png', 'both images kept: ' + Object.keys(got));
     assert(got['a.png'].imageDataUrl.length === big.length, 'a 6 MB image round-trips');

@@ -15,6 +15,7 @@
     answerSection: "#answerSection",
     answerRevealButton: "#answerSection .btn"
   };
+  var SUPPORT_UI = '[id^="qb-support-"], [id^="uw-support-"], [data-qb-support-root], [data-uw-support], [data-uw-support-qb-sources], [data-uw-support-qb-soumatome], .uw-support-note-reference-inline';
   var QUESTION_ID_PATTERN = /\b\d{3}[A-Z]\d{1,3}\b/;
   var OPTION_LABEL_PATTERN = /^[a-g]$/;
   var FULLWIDTH_OPTION_LABEL_PATTERN = /^[ａ-ｇ]$/;
@@ -45,7 +46,7 @@
     const tags = [];
     if (container.querySelector(SELECTORS.tagFirst)) tags.push("first");
     if (container.querySelector(SELECTORS.tagCompulsory)) tags.push("compulsory");
-    const imageAlts = Array.from(container.querySelectorAll("img[alt]")).map((img) => img.alt.trim()).filter(Boolean);
+    const imageAlts = Array.from(container.querySelectorAll("img[alt]")).filter((img) => !isSupportElement(img)).map((img) => img.alt.trim()).filter(Boolean);
     for (const alt of imageAlts) {
       if (!tags.includes(alt)) tags.push(alt);
     }
@@ -249,23 +250,30 @@
       (a, b) => normalizeSpace(a.textContent ?? "").length - normalizeSpace(b.textContent ?? "").length
     )[0] ?? null;
   }
+  function textWithout(root2, excluded) {
+    const walker = root2.ownerDocument.createTreeWalker(root2, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node2) {
+        if (node2.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+        return node2.matches(excluded) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+      }
+    });
+    const chunks = [];
+    let node;
+    while (node = walker.nextNode()) chunks.push(node.nodeValue ?? "");
+    return normalizeSpace(chunks.join(""));
+  }
   function extractQuestionText(container) {
-    const clone = container.cloneNode(true);
-    const pruneSelectors = [
+    const excluded = [
+      SUPPORT_UI,
       SELECTORS.options,
       SELECTORS.answerSection,
       SELECTORS.navArea,
-      ".question-nav",
       ".question-footer",
       ".widget-search",
       ".widget-note",
       ".contents__right"
-    ];
-    for (const selector of pruneSelectors) {
-      clone.querySelectorAll(selector).forEach((node) => node.remove());
-    }
-    const text = normalizeSpace(clone.textContent ?? "");
-    return text ? text.slice(0, 2400) : null;
+    ].join(", ");
+    return textWithout(container, excluded).slice(0, 2400) || null;
   }
   function extractOptionTexts(container) {
     const doc = container.ownerDocument;
@@ -273,7 +281,7 @@
     const options2 = legacyOptions.length > 0 ? legacyOptions : getNewUiOptionElements(doc);
     const results = [];
     for (const option of options2) {
-      const text = normalizeSpace(option.textContent ?? "");
+      const text = option.querySelector(SUPPORT_UI) ? textWithout(option, SUPPORT_UI) : normalizeSpace(option.textContent ?? "");
       if (!text) continue;
       if (!results.includes(text)) results.push(text);
     }
@@ -283,6 +291,7 @@
     const images = Array.from(container.querySelectorAll("img"));
     const results = [];
     for (const image of images) {
+      if (isSupportElement(image)) continue;
       const src = image.getAttribute("src") ?? "";
       if (!src) continue;
       if (image.closest(SELECTORS.options)) continue;
@@ -349,11 +358,7 @@
     return true;
   }
   function isSupportElement(element) {
-    return Boolean(
-      element.closest(
-        "#qb-support-root, #qb-support-marker, #qb-support-chat-root, [data-qb-support-root]"
-      )
-    );
+    return Boolean(element.closest(SUPPORT_UI));
   }
 
   // src/core/settings.ts
@@ -1015,8 +1020,12 @@ ${expl}`].filter(Boolean).join("\n\n");
     if (b === void 0) return a;
     return String(b?.updatedAt ?? "") >= String(a?.updatedAt ?? "") ? b : a;
   };
-  async function pageImagesGet(key) {
-    const [current2, old] = await Promise.all([get(IMAGES, key), legacyGet(IMAGES, key)]);
+  async function pageImagesGet(key, onCurrent) {
+    const currentRead = get(IMAGES, key).then((images) => {
+      if (images) onCurrent?.(images);
+      return images;
+    });
+    const [current2, old] = await Promise.all([currentRead, legacyGet(IMAGES, key)]);
     return { ...old ?? {}, ...current2 ?? {} };
   }
   async function pageImagesPut(key, imageName, record) {
@@ -1045,8 +1054,15 @@ ${expl}`].filter(Boolean).join("\n\n");
       tx.onabort = () => reject(taken ? new Error(IMAGE_NAME_TAKEN) : tx.error || new Error("IndexedDB write aborted"));
     });
   }
-  async function pageRecordGet(questionId) {
-    const [current2, old] = await Promise.all([get(RECORDS, questionId), legacyGet(RECORDS, questionId)]);
+  function pageCurrentRecordGet(questionId) {
+    return get(RECORDS, questionId);
+  }
+  async function pageRecordGet(questionId, onCurrent) {
+    const currentRead = pageCurrentRecordGet(questionId).then((record) => {
+      if (record !== void 0) onCurrent?.(record);
+      return record;
+    });
+    const [current2, old] = await Promise.all([currentRead, legacyGet(RECORDS, questionId)]);
     return newer(old, current2);
   }
   function pageRecordPut(questionId, record) {
@@ -1058,11 +1074,10 @@ ${expl}`].filter(Boolean).join("\n\n");
     for (const [key, value] of current2) out.set(key, newer(out.get(key), value));
     return [...out];
   }
-  async function pageImageStoresAll() {
-    const [current2, old] = await Promise.all([all(IMAGES), legacyAll(IMAGES)]);
-    const out = new Map(old);
-    for (const [key, value] of current2) out.set(key, { ...out.get(key) ?? {}, ...value });
-    return [...out];
+  async function pageImageStoreKeys() {
+    const keys = (db) => readRequest(db, IMAGES, (store) => store.getAllKeys());
+    const [current2, old] = await Promise.all([openDb().then(keys), legacyRead(IMAGES, keys, [])]);
+    return [...new Set([...current2, ...old].map(String))];
   }
   async function relayMarkGet(key) {
     return await get(RELAY, key) ?? await legacyGet(RELAY, key);
@@ -1442,6 +1457,7 @@ ${expl}`].filter(Boolean).join("\n\n");
   var contentThemeRepairFrame = null;
   var reflectionRenderQuestionId = null;
   var reflectionSaveChain = Promise.resolve();
+  var reflectionMirrorChain = Promise.resolve();
   var start = () => {
     logInjectionOnce();
     ensureMarker();
@@ -4686,18 +4702,25 @@ ${expl}`].filter(Boolean).join("\n\n");
     const stored = await storageGet(area, QB_REFLECTION_STORAGE_KEY);
     return normalizeReflectionStore(stored?.[QB_REFLECTION_STORAGE_KEY]);
   }
-  async function loadReflectionRecord(questionId) {
-    const store = await loadReflectionStore().catch(() => ({}));
-    const local = store[questionId] ?? null;
-    if (!imagesInExtensionDb()) return local;
-    let page;
-    try {
-      page = await withStepTimeout(pageRecordGet(questionId), 3e3, "\u632F\u308A\u8FD4\u308A\u306E\u8AAD\u307F\u51FA\u3057");
-    } catch {
-    }
-    if (!page) return local;
-    if (!local) return page;
-    return String(page.updatedAt ?? "") >= String(local.updatedAt ?? "") ? page : local;
+  async function loadReflectionRecord(questionId, onPreview) {
+    const localRead = loadReflectionStore().then((store) => store[questionId] ?? null);
+    if (!imagesInExtensionDb()) return localRead;
+    const preview = (record) => {
+      if (record) onPreview?.(record);
+      return record;
+    };
+    const wait = (read) => onPreview ? read : withStepTimeout(read, 3e3, "\u632F\u308A\u8FD4\u308A\u306E\u8AAD\u307F\u51FA\u3057");
+    const [local, page] = await Promise.allSettled([
+      wait(localRead.then(preview)),
+      wait(pageRecordGet(questionId, preview))
+    ]);
+    const fromLocal = local.status === "fulfilled" ? local.value : null;
+    const fromPage = page.status === "fulfilled" ? page.value : null;
+    if (fromPage && (!fromLocal || String(fromPage.updatedAt ?? "") >= String(fromLocal.updatedAt ?? ""))) return fromPage;
+    if (fromLocal) return fromLocal;
+    if (local.status === "rejected") throw local.reason;
+    if (page.status === "rejected") throw page.reason;
+    return null;
   }
   var relaySeq = 0;
   var relayWaiters = /* @__PURE__ */ new Map();
@@ -4756,7 +4779,7 @@ ${expl}`].filter(Boolean).join("\n\n");
       sha256: image.sha256,
       backfill
     });
-    if (!ack?.ok || ack.sha256 && ack.sha256 !== image.sha256) return false;
+    if (!ack?.ok || ack.sha256 !== image.sha256) return false;
     await relayMarkPut(`i:${questionId}|${image.imageName}`, image.sha256).catch(() => void 0);
     return true;
   }
@@ -4770,7 +4793,12 @@ ${expl}`].filter(Boolean).join("\n\n");
     }
     const pause = () => new Promise((resolve) => window.setTimeout(resolve, 700));
     const records = /* @__PURE__ */ new Map();
-    for (const record of Object.values(await loadReflectionStore().catch(() => ({})))) records.set(record.questionId, record);
+    let retry = false;
+    const oldRecords = await withStepTimeout(loadReflectionStore(), 3e3, "\u65E7\u4FDD\u5B58\u5148\u306E\u672C\u6587").catch(() => {
+      retry = true;
+      return {};
+    });
+    for (const record of Object.values(oldRecords)) records.set(record.questionId, record);
     for (const [questionId, record] of await pageRecordsAll().catch(() => [])) {
       const held = records.get(questionId);
       if (!held || String(record.updatedAt ?? "") >= String(held.updatedAt ?? "")) records.set(questionId, record);
@@ -4782,16 +4810,16 @@ ${expl}`].filter(Boolean).join("\n\n");
       else failed++;
       await pause();
     }
-    const questions = /* @__PURE__ */ new Set([...records.keys(), ...(await pageImageStoresAll().catch(() => [])).map(([key]) => key.slice(QB_REFLECTION_IMAGE_STORAGE_PREFIX.length))]);
+    const questions = /* @__PURE__ */ new Set([...records.keys(), ...(await pageImageStoreKeys().catch(() => [])).filter((key) => key.startsWith(QB_REFLECTION_IMAGE_STORAGE_PREFIX)).map((key) => key.slice(QB_REFLECTION_IMAGE_STORAGE_PREFIX.length))]);
     const area = webext.storage?.local ?? getStorageArea(false);
     for (const questionId of questions) {
       const images = await loadReflectionImageStore(questionId);
       const legacyKey = getReflectionImageStorageKey(questionId);
       let legacy2 = {};
       try {
-        legacy2 = area ? normalizeReflectionImageStore((await storageGet(area, legacyKey))?.[legacyKey]) : {};
+        legacy2 = area ? normalizeReflectionImageStore((await withStepTimeout(storageGet(area, legacyKey), 3e3, "\u65E7\u4FDD\u5B58\u5148\u306E\u753B\u50CF"))?.[legacyKey]) : {};
       } catch {
-        legacy2 = {};
+        retry = true;
       }
       const moved = [];
       for (const image of Object.values(images)) {
@@ -4817,12 +4845,12 @@ ${expl}`].filter(Boolean).join("\n\n");
       }
     }
     console.log("[QB_SUPPORT][relay] backfill done", { sent, failed });
-    if (failed) backfillStarted = false;
+    if (failed || retry) backfillStarted = false;
   }
-  async function loadReflectionDataForContext(context) {
+  async function loadReflectionDataForContext(context, onImages) {
     const [saved, savedImages] = await Promise.all([
       loadReflectionRecord(context.questionId),
-      loadReflectionImageStore(context.questionId)
+      loadReflectionImageStore(context.questionId, onImages)
     ]);
     const liveQuestionCode = context.info?.id ?? context.snapshot?.id ?? null;
     const legacyQuestionId = context.legacyQuestionId;
@@ -4861,13 +4889,14 @@ ${expl}`].filter(Boolean).join("\n\n");
     }
     return [saved, savedImages];
   }
-  function saveReflectionRecord(context, reflection) {
+  function saveReflectionRecord(context, reflection, loaded, mirrorToLocal) {
     const operation = reflectionSaveChain.catch(() => void 0).then(async () => {
       const area = webext.storage?.local ?? getStorageArea(false);
       const ipad = imagesInExtensionDb();
       if (!area && !ipad) throw new Error("storage.local is unavailable");
-      const store = await loadReflectionStore().catch(() => ({}));
-      const existing = ipad ? await loadReflectionRecord(context.questionId) ?? void 0 : store[context.questionId];
+      const store = ipad ? {} : await loadReflectionStore();
+      const current2 = ipad ? await withStepTimeout(pageCurrentRecordGet(context.questionId), 3e3, "\u7AEF\u672B\u306E\u672C\u6587") : store[context.questionId];
+      const existing = ipad && loaded && (!current2 || String(loaded.updatedAt) > String(current2.updatedAt)) ? loaded : current2;
       const record = buildReflectionRecord({
         questionId: context.questionId,
         url: context.url,
@@ -4880,8 +4909,12 @@ ${expl}`].filter(Boolean).join("\n\n");
       if (ipad) {
         await withStepTimeout(pageRecordPut(context.questionId, record), 5e3, "\u632F\u308A\u8FD4\u308A\u306E\u4FDD\u5B58");
         void relayRecord(record);
-        if (area) {
-          void withStepTimeout(storageSet(area, { [QB_REFLECTION_STORAGE_KEY]: pruneReflectionStore(store) }), 5e3, "storage.local").catch(() => void 0);
+        if (area && mirrorToLocal) {
+          reflectionMirrorChain = reflectionMirrorChain.then(async () => {
+            const mirror = await withStepTimeout(loadReflectionStore(), 3e3, "\u65E7\u4FDD\u5B58\u5148\u306E\u672C\u6587");
+            mirror[context.questionId] = record;
+            await withStepTimeout(storageSet(area, { [QB_REFLECTION_STORAGE_KEY]: pruneReflectionStore(mirror) }), 5e3, "storage.local");
+          }).catch(() => void 0);
         }
       } else {
         await storageSet(area, {
@@ -4911,49 +4944,45 @@ ${expl}`].filter(Boolean).join("\n\n");
     }
     return store;
   }
-  var lastImageSources = null;
   function imagesInExtensionDb() {
     return !(getManifest()?.permissions || []).includes("unlimitedStorage");
   }
-  async function imageStoreMessage(message, timeoutMs = 1e4) {
-    let timer = 0;
-    const response = await Promise.race([
-      sendRuntimeMessage(message).catch(() => void 0),
-      new Promise((resolve) => {
-        timer = window.setTimeout(() => resolve(void 0), timeoutMs);
-      })
-    ]).finally(() => window.clearTimeout(timer));
-    if (!response?.ok) throw new Error(response?.error || "\u62E1\u5F35\u306E\u753B\u50CF\u4FDD\u5B58\u5148\u304C\u5FDC\u7B54\u3057\u307E\u305B\u3093");
-    return normalizeReflectionImageStore(response.store);
-  }
-  async function loadReflectionImageStore(questionId) {
-    const storageKey = getReflectionImageStorageKey(questionId);
+  async function loadReflectionImageStore(questionId, onChange, requireLocalForName = false) {
+    const key = getReflectionImageStorageKey(questionId);
     const area = webext.storage?.local ?? getStorageArea(false);
-    const legacy2 = async () => {
-      if (!area) return {};
-      try {
-        const stored = await storageGet(area, storageKey);
-        return normalizeReflectionImageStore(stored?.[storageKey]);
-      } catch {
-        return {};
-      }
+    const localRead = area ? storageGet(area, key).then((stored) => normalizeReflectionImageStore(stored?.[key])) : Promise.resolve({});
+    if (!imagesInExtensionDb()) return localRead.catch(() => ({}));
+    let old = {}, background = {}, page = {};
+    let pageOk = false, pending = true;
+    const merged = () => ({ ...old, ...background, ...page });
+    const notify = () => onChange?.(merged(), {
+      db: Object.keys(page).length + Object.keys(background).length,
+      old: Object.keys(old).length,
+      dbAnswered: pageOk,
+      pending
+    });
+    const showPage = (images) => {
+      page = normalizeReflectionImageStore(images);
+      pageOk = true;
+      notify();
     };
-    if (!imagesInExtensionDb()) return legacy2();
-    const old = await legacy2();
-    let page = {}, pageOk = true;
-    try {
-      page = normalizeReflectionImageStore(await withStepTimeout(pageImagesGet(storageKey), 3e3, "\u753B\u50CF\u306E\u8AAD\u307F\u51FA\u3057"));
-    } catch (error) {
-      pageOk = false;
-      console.warn("[QB_SUPPORT][reflection] page image store unavailable", error?.message);
-    }
-    let background = {};
-    try {
-      background = await imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 1500);
-    } catch {
-    }
-    lastImageSources = { db: Object.keys(page).length + Object.keys(background).length, old: Object.keys(old).length, dbAnswered: pageOk };
-    return { ...old, ...background, ...page };
+    const readLocalImages = withStepTimeout(localRead.then((images) => {
+      old = images;
+      notify();
+    }), 3e3, "\u65E7\u4FDD\u5B58\u5148\u306E\u753B\u50CF");
+    await Promise.all([
+      requireLocalForName ? readLocalImages : readLocalImages.catch(() => void 0),
+      withStepTimeout(pageImagesGet(key, showPage).then(showPage), 3e3, "\u753B\u50CF\u306E\u8AAD\u307F\u51FA\u3057").catch(() => void 0),
+      withStepTimeout(sendRuntimeMessage({ type: "QB_IMAGE_STORE_GET", key }).then((reply) => {
+        if (reply?.ok) {
+          background = normalizeReflectionImageStore(reply.store);
+          notify();
+        }
+      }), 1500, "\u65E7\u62E1\u5F35\u306E\u753B\u50CF").catch(() => void 0)
+    ]);
+    pending = false;
+    notify();
+    return merged();
   }
   function getReflectionImageName(marker) {
     const match = String(marker || "").match(
@@ -5698,7 +5727,7 @@ ${serializeReflectionList(nested, depth + 1)}`;
     }
     const sha256 = await sha256Hex(bytes);
     const storageKey = getReflectionImageStorageKey(context.questionId);
-    const store = await loadReflectionImageStore(context.questionId);
+    const store = await loadReflectionImageStore(context.questionId, void 0, true);
     const duplicate = Object.values(store).find(
       (image) => image.sha256 === sha256
     );
@@ -5851,7 +5880,7 @@ ${serializeReflectionList(nested, depth + 1)}`;
     (document.body || document.documentElement).appendChild(notice);
     window.setTimeout(() => notice.remove(), error ? 8e3 : 3e3);
   }
-  function buildReflectionPanel(context, saved, savedImages) {
+  function buildReflectionPanel(context, saved, savedImages, mirrorToLocal = true) {
     const container = document.createElement("div");
     container.id = REFLECTION_CONTAINER_ID;
     container.dataset.questionId = context.questionId;
@@ -5932,9 +5961,6 @@ ${serializeReflectionList(nested, depth + 1)}`;
     const footer = document.createElement("div");
     footer.className = "qb-support-reflection-footer";
     footer.textContent = "\u554F\u984CID\u30FB\u554F\u984C\u6587\u30FB\u9078\u629E\u80A2\u30FB\u6DFB\u4ED8\u753B\u50CF\u3068\u3068\u3082\u306BAnki\u751F\u6210\u7528\u30C7\u30FC\u30BF\u3068\u3057\u3066\u4FDD\u5B58\u3057\u307E\u3059";
-    if (imagesInExtensionDb() && lastImageSources) {
-      footer.textContent += lastImageSources.dbAnswered ? `\uFF08\u753B\u50CF: \u65B0\u3057\u3044\u4FDD\u5B58\u5148 ${lastImageSources.db}\u679A\u30FB\u5143\u306E\u4FDD\u5B58\u5148 ${lastImageSources.old}\u679A\uFF09` : `\uFF08\u753B\u50CF: \u65B0\u3057\u3044\u4FDD\u5B58\u5148\u304C\u5FDC\u7B54\u3057\u307E\u305B\u3093\u30FB\u5143\u306E\u4FDD\u5B58\u5148 ${lastImageSources.old}\u679A\uFF09`;
-    }
     let saveTimer = null;
     let lastSavedText = saved?.reflection ?? "";
     let attachmentChain = Promise.resolve();
@@ -5960,7 +5986,7 @@ ${serializeReflectionList(nested, depth + 1)}`;
         return;
       }
       try {
-        await saveReflectionRecord(context, value);
+        await saveReflectionRecord(context, value, saved, mirrorToLocal);
         lastSavedText = value;
         setStatus2("\u4FDD\u5B58\u6E08\u307F");
       } catch (error) {
@@ -6026,7 +6052,7 @@ ${serializeReflectionList(nested, depth + 1)}`;
             const marker2 = normalizeReflectionImageMarker(image.imageName);
             const latest = getReflectionEditorText(editor);
             const nextValue = latest.includes(marker2) ? latest : `${latest}${latest ? "\n\n" : ""}${marker2}`;
-            await saveReflectionRecord(context, nextValue);
+            await saveReflectionRecord(context, nextValue, saved, mirrorToLocal);
             lastSavedText = nextValue;
             showReflectionNotice(
               "\u554F\u984C\u5207\u66FF\u524D\u306E\u632F\u308A\u8FD4\u308A\u3078\u753B\u50CF\u3092\u4FDD\u5B58\u3057\u307E\u3057\u305F\u3002",
@@ -6045,6 +6071,7 @@ ${serializeReflectionList(nested, depth + 1)}`;
             image,
             insertionRange
           );
+          node.dataset.savedHere = "true";
           if (!alreadyPresent) insertedNodes.push(node);
           insertionRange = getReflectionEditorSelectionRange(editor);
           console.log("[QB_SUPPORT][reflection] image stored", {
@@ -6222,6 +6249,21 @@ ${serializeReflectionList(nested, depth + 1)}`;
       questionId: container.dataset.questionId ?? null
     });
   }
+  function updateReflectionThumbnails(panel2, images) {
+    for (const node of Array.from(panel2.querySelectorAll(".qb-support-reflection-inline-image"))) {
+      const image = images[node.dataset.imageName ?? ""];
+      if (image && !node.dataset.savedHere && node.querySelector("img")?.getAttribute("src") !== image.imageDataUrl) {
+        setReflectionInlineImageSource(node, image);
+      }
+    }
+  }
+  function updateReflectionImageFooter(panel2, sources) {
+    var _a;
+    const footer = panel2.querySelector(".qb-support-reflection-footer");
+    if (!footer || !sources) return;
+    (_a = footer.dataset).label ?? (_a.label = footer.textContent ?? "");
+    footer.textContent = footer.dataset.label + (sources.dbAnswered ? `\uFF08\u753B\u50CF: \u65B0\u3057\u3044\u4FDD\u5B58\u5148 ${sources.db}\u679A\u30FB\u5143\u306E\u4FDD\u5B58\u5148 ${sources.old}\u679A\uFF09` : `\uFF08\u753B\u50CF: \u65B0\u3057\u3044\u4FDD\u5B58\u5148${sources.pending ? "\u3092\u78BA\u8A8D\u4E2D" : "\u304C\u5FDC\u7B54\u3057\u307E\u305B\u3093"}\u30FB\u5143\u306E\u4FDD\u5B58\u5148 ${sources.old}\u679A\uFF09`);
+  }
   async function syncReflectionPanel(reason) {
     if (window !== window.top || !isQbHost() && !isMoshiHost2()) return;
     const context = getReflectionContext();
@@ -6240,18 +6282,87 @@ ${serializeReflectionList(nested, depth + 1)}`;
     if (existing) removeReflectionPanel("question-changed");
     reflectionRenderQuestionId = context.questionId;
     try {
-      const [saved, savedImages] = await loadReflectionDataForContext(context);
+      let panel2 = null;
+      let images = {};
+      let sources = null;
+      const onImages = (available, counts) => {
+        images = available;
+        sources = counts;
+        if (panel2?.isConnected) {
+          updateReflectionThumbnails(panel2, images);
+          updateReflectionImageFooter(panel2, counts);
+        }
+      };
+      let saved;
+      let mirrorToLocal = true;
+      if (imagesInExtensionDb() && !context.legacyQuestionId) {
+        const preview = document.createElement("div");
+        preview.id = REFLECTION_CONTAINER_ID;
+        preview.dataset.questionId = context.questionId;
+        preview.setAttribute("aria-busy", "true");
+        const status = document.createElement("div");
+        status.className = "qb-support-reflection-head";
+        status.textContent = "\u632F\u308A\u8FD4\u308A\u3092\u8AAD\u307F\u8FBC\u307F\u4E2D\u2026";
+        const body = document.createElement("div");
+        body.className = "qb-support-reflection-editor";
+        preview.append(status, body);
+        placement.parent.insertBefore(preview, placement.before);
+        panel2 = preview;
+        let previewRecord = null;
+        void loadReflectionImageStore(context.questionId, onImages).catch(() => void 0);
+        let useDisplayed;
+        const editDisplayed = new Promise((resolve) => {
+          useDisplayed = resolve;
+        });
+        const slow = window.setTimeout(() => {
+          if (!preview.isConnected) return;
+          status.textContent = "\u3059\u3079\u3066\u306E\u4FDD\u5B58\u5148\u306E\u672C\u6587\u3092\u307E\u3060\u78BA\u8A8D\u3067\u304D\u3066\u3044\u307E\u305B\u3093\u3002";
+          const edit = document.createElement("button");
+          edit.textContent = "\u8868\u793A\u4E2D\u306E\u5185\u5BB9\u3067\u7DE8\u96C6";
+          edit.onclick = () => {
+            mirrorToLocal = false;
+            useDisplayed(previewRecord);
+          };
+          status.appendChild(edit);
+        }, 3e3);
+        try {
+          const reconciled = loadReflectionRecord(context.questionId, (record) => {
+            if (!preview.isConnected || previewRecord && String(previewRecord.updatedAt) > String(record.updatedAt)) return;
+            if (previewRecord?.reflection !== record.reflection) setReflectionEditorMarkdown(body, record.reflection, images);
+            previewRecord = record;
+          });
+          saved = await Promise.race([reconciled, editDisplayed]);
+        } catch {
+          if (preview.isConnected) {
+            status.textContent = "\u4FDD\u5B58\u3057\u305F\u632F\u308A\u8FD4\u308A\u3092\u78BA\u8A8D\u3067\u304D\u307E\u305B\u3093\u3002";
+            const retry = document.createElement("button");
+            retry.textContent = "\u518D\u8AAD\u307F\u8FBC\u307F";
+            retry.onclick = () => {
+              preview.remove();
+              void syncReflectionPanel("retry");
+            };
+            status.appendChild(retry);
+          }
+          return;
+        } finally {
+          window.clearTimeout(slow);
+        }
+        if (!preview.isConnected) return;
+        preview.remove();
+      } else {
+        [saved, images] = await loadReflectionDataForContext(context, (_images, counts) => {
+          sources = counts;
+        });
+      }
       const liveContext = getReflectionContext();
       const livePlacement = getReflectionPlacement();
-      if (!liveContext || liveContext.questionId !== context.questionId || !livePlacement) {
-        return;
-      }
-      const current2 = document.getElementById(
-        REFLECTION_CONTAINER_ID
-      );
+      if (!liveContext || liveContext.questionId !== context.questionId || !livePlacement) return;
+      const current2 = document.getElementById(REFLECTION_CONTAINER_ID);
       if (current2?.dataset.questionId === context.questionId) return;
       if (current2) removeReflectionPanel("replace-stale-panel");
-      const container = buildReflectionPanel(liveContext, saved, savedImages);
+      const container = buildReflectionPanel(liveContext, saved, images, mirrorToLocal);
+      panel2 = container;
+      updateReflectionImageFooter(panel2, sources);
       livePlacement.parent.insertBefore(container, livePlacement.before);
       if (imagesInExtensionDb()) window.setTimeout(() => void backfillToMini().catch(() => {
         backfillStarted = false;

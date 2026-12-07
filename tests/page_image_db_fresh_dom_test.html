@@ -13,7 +13,7 @@
     // version 1 would find no store).
     assert(Object.keys(await PageImg.pageImagesGet('qb_support_reflection_images_v1:q1')).length === 0, 'nothing at first');
     assert((await PageImg.pageRecordGet('q1')) === undefined && (await PageImg.relayMarkGet('r:q1')) === undefined, 'no record, no mark');
-    assert((await PageImg.pageRecordsAll()).length === 0 && (await PageImg.pageImageStoresAll()).length === 0, 'empty lists');
+    assert((await PageImg.pageRecordsAll()).length === 0 && (await PageImg.pageImageStoreKeys()).length === 0, 'empty lists');
     await PageImg.pageImagesPut('qb_support_reflection_images_v1:q1', 'QB_1_reflection_1.png', { sha256: 'a', imageDataUrl: 'data:image/png;base64,A' });
     assert((await PageImg.pageImagesGet('qb_support_reflection_images_v1:q1'))['QB_1_reflection_1.png'].sha256 === 'a', 'write and read');
     const list = (await indexedDB.databases()).map(d => d.name);
