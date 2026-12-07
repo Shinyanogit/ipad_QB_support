@@ -133,6 +133,9 @@
     assert(requests.at(-1).api,'API error should stop at API');
     await send('same conversation retry',complete('api_next','API again'));
     assert(requests.at(-1).api,'sticky after API error');
+    const lastReplay = requests.at(-1).body.input.slice(1).map(m=>m.content);
+    assert(lastReplay.slice(-2).join('|')==='before output SSE|same conversation retry',
+      'a visible question survives even if the API never answered');
     q('.question-wrapper .header span').textContent='111A2';
     await until(()=>messages().length===0,'conversation reset after question navigation');
     await send('new question',complete('new','new answer'));

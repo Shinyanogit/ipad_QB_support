@@ -3882,16 +3882,16 @@ ${expl}`].filter(Boolean).join("\n\n");
         );
         if (usage) setChatMessageMeta(placeholder, session.usingApi ? `${apiLabel} \xB7 ${usage}` : usage);
       }
-      if (text) chatHistory.push({ role: "user", content: userMessage }, { role: "assistant", content: text });
+      chatHistory.push({ role: "user", content: userMessage });
+      if (text) chatHistory.push({ role: "assistant", content: text });
       chatLastResponseId = session.usingApi ? null : response.responseId;
     } catch (error) {
       if (!current2()) return;
       if (placeholder) {
         setChatMessageContent(placeholder, "assistant", received || "\u5FDC\u7B54\u306B\u5931\u6557\u3057\u307E\u3057\u305F");
         placeholder.classList.remove("is-pending");
-      }
-      if (received) {
-        chatHistory.push({ role: "user", content: userMessage }, { role: "assistant", content: received });
+        chatHistory.push({ role: "user", content: userMessage });
+        if (received) chatHistory.push({ role: "assistant", content: received });
         chatLastResponseId = null;
       }
       const message = error instanceof Error ? error.message : String(error);

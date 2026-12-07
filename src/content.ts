@@ -2968,16 +2968,16 @@ async function handleChatSend() {
         session.usingApi ? FALLBACK_MODEL : backendModel, session.usingApi ? "apiKey" : "backend");
       if (usage) setChatMessageMeta(placeholder, session.usingApi ? `${apiLabel} · ${usage}` : usage);
     }
-    if (text) chatHistory.push({ role: "user", content: userMessage }, { role: "assistant", content: text });
+    chatHistory.push({ role: "user", content: userMessage });
+    if (text) chatHistory.push({ role: "assistant", content: text });
     chatLastResponseId = session.usingApi ? null : response.responseId;
   } catch (error) {
     if (!current()) return;
     if (placeholder) {
       setChatMessageContent(placeholder, "assistant", received || "応答に失敗しました");
       placeholder.classList.remove("is-pending");
-    }
-    if (received) {
-      chatHistory.push({ role: "user", content: userMessage }, { role: "assistant", content: received });
+      chatHistory.push({ role: "user", content: userMessage });
+      if (received) chatHistory.push({ role: "assistant", content: received });
       chatLastResponseId = null;
     }
     const message = error instanceof Error ? error.message : String(error);
