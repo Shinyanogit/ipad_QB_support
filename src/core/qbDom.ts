@@ -15,6 +15,9 @@ const SELECTORS = {
   answerRevealButton: "#answerSection .btn",
 };
 
+// Both extensions insert controls, source excerpts and full-size images inside the question DOM.
+const SUPPORT_UI = '[id^="qb-support-"], [id^="uw-support-"], [data-qb-support-root], [data-uw-support], [data-uw-support-qb-sources], [data-uw-support-qb-soumatome], .uw-support-note-reference-inline';
+
 const QUESTION_ID_PATTERN = /\b\d{3}[A-Z]\d{1,3}\b/;
 const OPTION_LABEL_PATTERN = /^[a-g]$/;
 const FULLWIDTH_OPTION_LABEL_PATTERN = /^[ａ-ｇ]$/;
@@ -56,6 +59,7 @@ export function extractQuestionInfo(doc: Document, url: string): QuestionInfo | 
   if (container.querySelector(SELECTORS.tagFirst)) tags.push("first");
   if (container.querySelector(SELECTORS.tagCompulsory)) tags.push("compulsory");
   const imageAlts = Array.from(container.querySelectorAll<HTMLImageElement>("img[alt]"))
+    .filter(img => !isSupportElement(img))
     .map((img) => img.alt.trim())
     .filter(Boolean);
   for (const alt of imageAlts) {
@@ -304,23 +308,24 @@ function findNewUiNavigationTarget(
   );
 }
 
+// Preserve textContent's concatenation, but never clone or descend into injected note pages and PNGs.
+function textWithout(root: HTMLElement, excluded: string): string {
+  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+      return (node as Element).matches(excluded) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+    },
+  });
+  const chunks: string[] = [];
+  let node: Node | null;
+  while ((node = walker.nextNode())) chunks.push(node.nodeValue ?? "");
+  return normalizeSpace(chunks.join(""));
+}
+
 function extractQuestionText(container: HTMLElement): string | null {
-  const clone = container.cloneNode(true) as HTMLElement;
-  const pruneSelectors = [
-    SELECTORS.options,
-    SELECTORS.answerSection,
-    SELECTORS.navArea,
-    ".question-nav",
-    ".question-footer",
-    ".widget-search",
-    ".widget-note",
-    ".contents__right",
-  ];
-  for (const selector of pruneSelectors) {
-    clone.querySelectorAll(selector).forEach((node) => node.remove());
-  }
-  const text = normalizeSpace(clone.textContent ?? "");
-  return text ? text.slice(0, 2400) : null;
+  const excluded = [SUPPORT_UI, SELECTORS.options, SELECTORS.answerSection, SELECTORS.navArea,
+    ".question-footer", ".widget-search", ".widget-note", ".contents__right"].join(", ");
+  return textWithout(container, excluded).slice(0, 2400) || null;
 }
 
 function extractOptionTexts(container: HTMLElement): string[] {
@@ -329,7 +334,7 @@ function extractOptionTexts(container: HTMLElement): string[] {
   const options = legacyOptions.length > 0 ? legacyOptions : getNewUiOptionElements(doc);
   const results: string[] = [];
   for (const option of options) {
-    const text = normalizeSpace(option.textContent ?? "");
+    const text = option.querySelector(SUPPORT_UI) ? textWithout(option, SUPPORT_UI) : normalizeSpace(option.textContent ?? "");
     if (!text) continue;
     if (!results.includes(text)) results.push(text);
   }
@@ -340,6 +345,7 @@ function extractQuestionImageUrls(container: HTMLElement, url: string): string[]
   const images = Array.from(container.querySelectorAll<HTMLImageElement>("img"));
   const results: string[] = [];
   for (const image of images) {
+    if (isSupportElement(image)) continue;
     const src = image.getAttribute("src") ?? "";
     if (!src) continue;
     if (image.closest(SELECTORS.options)) continue;
@@ -418,9 +424,5 @@ function isEnabled(element: HTMLElement): boolean {
 }
 
 function isSupportElement(element: HTMLElement): boolean {
-  return Boolean(
-    element.closest(
-      "#qb-support-root, #qb-support-marker, #qb-support-chat-root, [data-qb-support-root]"
-    )
-  );
+  return Boolean(element.closest(SUPPORT_UI));
 }

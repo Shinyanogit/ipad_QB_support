@@ -1,0 +1,62 @@
+<!doctype html><meta charset="utf-8"><title>QB attachment migration with acknowledged bytes</title>
+<pre id="result">RUNNING</pre>
+<div class="question-container"><div class="question-wrapper"><div class="header"><span>111A1</span></div></div>
+<p>合成問題</p><section id="resultcontent">解説</section></div>
+<script>
+(async () => {
+  const out = document.getElementById('result');
+  const assert = (ok, label) => { if (!ok) throw Error(label); };
+  const request = req => new Promise((resolve,reject) => { req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
+  try {
+    const key = 'qb_support_reflection_images_v1:';
+    const data = document.createElement('canvas').toDataURL('image/png');
+    const bytes = Uint8Array.from(atob(data.split(',')[1]), c => c.charCodeAt(0));
+    const sha = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)), n=>n.toString(16).padStart(2,'0')).join('');
+    const image = (questionId,i) => ({questionId,imageName:'QB_111A1_reflection_'+i+'.png',imageDataUrl:data,sha256:sha});
+    const good = image('a',1), wrong = image('a',2), noHash = image('a',3), orphan = image('image-only',4);
+    const unhashed = image('a',5); delete unhashed.sha256;
+    const legacy = {
+      qb_support_reflections_v1:{a:{questionId:'a',reflection:'本文',updatedAt:'2026-12-01'}},
+      [key+'a']:{[good.imageName]:good,[wrong.imageName]:wrong,[noHash.imageName]:noHash,[unhashed.imageName]:unhashed},
+    };
+    const seen = new Set();
+    const open = indexedDB.open('qb_support_reflections',1);
+    open.onupgradeneeded = () => { for (const s of ['questions','records','relay']) open.result.createObjectStore(s); };
+    const db = await request(open);
+    const tx = db.transaction('questions','readwrite');
+    tx.objectStore('questions').put({[orphan.imageName]:orphan},key+'image-only');
+    await new Promise((resolve,reject) => { tx.oncomplete = resolve; tx.onabort = reject; });
+    addEventListener('message', event => {
+      if (event.source !== window) return;
+      const m = event.data;
+      if (m?.type === 'qb-support:relay-ping') { window.postMessage({type:'uw-support:relay-pong'},'/'); return; }
+      if (!['qb-support:reflection','qb-support:reflection-image'].includes(m?.type)) return;
+      const ack = {type:'uw-support:reflection-ack',id:m.id,ok:true};
+      if (m.imageName) {
+        if (m.imageDataUrl !== data || m.sha256 !== sha) { out.textContent='FAIL relay altered original'; return; }
+        seen.add(m.imageName);
+        if (m.imageName !== noHash.imageName) ack.sha256 = m.imageName === wrong.imageName ? '0'.repeat(64) : sha;
+      }
+      window.postMessage(ack,'/');
+    });
+    const api = { storage:{local:{get:async k=>({[k]:legacy[k]}),set:async patch=>Object.assign(legacy,patch)}},
+      runtime:{id:'qb-fixture',getManifest:()=>({permissions:['storage']}),onMessage:{addListener(){}},sendMessage:async()=>({ok:true,store:{}})} };
+    const src = await (await fetch('../extension/content.js')).text();
+    new Function('location','globalThis',src)(new URL('https://qb.medilink-study.com/?question_id=a'),{chrome:api});
+    const start = Date.now();
+    while (!seen.has(orphan.imageName) || legacy[key+'a'][good.imageName] || legacy[key+'a'][unhashed.imageName]) {
+      if (Date.now() - start > 24000) throw Error('migration failed: '+[...seen]);
+      await new Promise(r=>setTimeout(r,50));
+    }
+    const read = (store,k) => request(db.transaction(store).objectStore(store).get(k));
+    assert((await read('questions',key+'a'))[good.imageName].imageDataUrl === data, 'confirmed PNG not read back');
+    assert((await read('relay','i:a|'+good.imageName)) === sha, 'missing confirmed hash');
+    assert((await read('relay','i:a|'+unhashed.imageName)) === sha && (await read('questions',key+'a'))[unhashed.imageName]?.imageDataUrl === data, 'unhashed original not confirmed with recovered digest');
+    for (const file of [wrong,noHash]) {
+      assert(legacy[key+'a'][file.imageName]?.imageDataUrl === data, 'unverified old copy removed');
+      assert(!(await read('relay','i:a|'+file.imageName)), 'unverified ACK stored');
+    }
+    out.textContent='PASS image-only question relayed, committed page bytes retained, wrong and missing ACK hashes keep legacy originals';
+  } catch (e) { out.textContent='FAIL '+e.message+'\n'+e.stack; }
+})();
+</script>

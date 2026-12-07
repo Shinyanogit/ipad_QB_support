@@ -35,9 +35,11 @@ import {
 import { copyText, readCopyQuestion } from "./core/qbCopy";
 import {
   IMAGE_NAME_TAKEN,
+  pageCurrentImagesGet,
   pageImagesGet,
   pageImagesPut,
-  pageImageStoresAll,
+  pageImageStoreKeys,
+  pageCurrentRecordGet,
   pageRecordGet,
   pageRecordPut,
   pageRecordsAll,
@@ -274,6 +276,7 @@ let themeQuery: MediaQueryList | null = null;
 let contentThemeRepairFrame: number | null = null;
 let reflectionRenderQuestionId: string | null = null;
 let reflectionSaveChain: Promise<void> = Promise.resolve();
+let reflectionMirrorChain: Promise<void> = Promise.resolve();
 
 const start = () => {
   logInjectionOnce();
@@ -3994,19 +3997,26 @@ async function loadReflectionStore(): Promise<QBReflectionStore> {
 }
 
 async function loadReflectionRecord(
-  questionId: string
+  questionId: string,
+  onPreview?: (record: QBReflectionRecord) => void
 ): Promise<QBReflectionRecord | null> {
-  const store = await loadReflectionStore().catch(() => ({} as QBReflectionStore));
-  const local = store[questionId] ?? null;
-  if (!imagesInExtensionDb()) return local;
-  // iPad: the page database holds what storage.local could not take; the newer of the two wins.
-  let page: QBReflectionRecord | undefined;
-  try {
-    page = await withStepTimeout(pageRecordGet<QBReflectionRecord>(questionId), 3000, "振り返りの読み出し");
-  } catch { /* storage.local alone. */ }
-  if (!page) return local;
-  if (!local) return page;
-  return String(page.updatedAt ?? "") >= String(local.updatedAt ?? "") ? page : local;
+  const localRead = loadReflectionStore().then(store => store[questionId] ?? null);
+  if (!imagesInExtensionDb()) return localRead;
+  const preview = (record: QBReflectionRecord | null) => { if (record) onPreview?.(record); return record; };
+  // The ordinary QB panel can display the available copy and keep listening for a late, newer record.
+  // Callers without a preview (Moshi ownership checks) need a bounded answer.
+  const wait = <T>(read: Promise<T>) => onPreview ? read : withStepTimeout(read, 3000, "振り返りの読み出し");
+  const [local, page] = await Promise.allSettled([
+    wait(localRead.then(preview)),
+    wait(pageRecordGet<QBReflectionRecord>(questionId, preview)),
+  ]);
+  const fromLocal = local.status === "fulfilled" ? local.value : null;
+  const fromPage = page.status === "fulfilled" ? page.value : null;
+  if (fromPage && (!fromLocal || String(fromPage.updatedAt ?? "") >= String(fromLocal.updatedAt ?? ""))) return fromPage;
+  if (fromLocal) return fromLocal;
+  if (local.status === "rejected") throw local.reason;
+  if (page.status === "rejected") throw page.reason;
+  return null;
 }
 
 // ---- To the mini through UW Support (iPad, 0.1.35) ----
@@ -4051,7 +4061,7 @@ async function relayImage(questionId: string, image: QBReflectionImageRecord, ba
   const ack = await relayToMini("qb-support:reflection-image", {
     questionId, imageName: image.imageName, imageDataUrl: image.imageDataUrl, sha256: image.sha256, backfill,
   });
-  if (!ack?.ok || (ack.sha256 && ack.sha256 !== image.sha256)) return false;
+  if (!ack?.ok || ack.sha256 !== image.sha256) return false;
   await relayMarkPut(`i:${questionId}|${image.imageName}`, image.sha256).catch(() => undefined);
   return true;
 }
@@ -4063,7 +4073,12 @@ async function backfillToMini(): Promise<void> {
   if (!(await relayAvailable())) { backfillStarted = false; return; }
   const pause = () => new Promise((resolve) => window.setTimeout(resolve, 700));
   const records = new Map<string, QBReflectionRecord>();
-  for (const record of Object.values(await loadReflectionStore().catch(() => ({} as QBReflectionStore)))) records.set(record.questionId, record);
+  let retry = false;
+  const oldRecords = await withStepTimeout(loadReflectionStore(), 3000, "旧保存先の本文").catch(() => {
+    retry = true;
+    return {} as QBReflectionStore;
+  });
+  for (const record of Object.values(oldRecords)) records.set(record.questionId, record);
   for (const [questionId, record] of await pageRecordsAll<QBReflectionRecord>().catch(() => [])) {
     const held = records.get(questionId);
     if (!held || String(record.updatedAt ?? "") >= String(held.updatedAt ?? "")) records.set(questionId, record);
@@ -4074,15 +4089,21 @@ async function backfillToMini(): Promise<void> {
     if (await relayRecord(record, true)) sent++; else failed++;
     await pause();
   }
-  const questions = new Set<string>([...records.keys(), ...(await pageImageStoresAll().catch(() => [])).map(([key]) => key.slice(QB_REFLECTION_IMAGE_STORAGE_PREFIX.length))]);
+  const questions = new Set<string>([...records.keys(), ...(await pageImageStoreKeys().catch(() => [])).filter(key => key.startsWith(QB_REFLECTION_IMAGE_STORAGE_PREFIX)).map(key => key.slice(QB_REFLECTION_IMAGE_STORAGE_PREFIX.length))]);
   const area = webext.storage?.local ?? getStorageArea(false);
   for (const questionId of questions) {
     const images = await loadReflectionImageStore(questionId);
     const legacyKey = getReflectionImageStorageKey(questionId);
     let legacy: QBReflectionImageStore = {};
-    try { legacy = area ? normalizeReflectionImageStore((await storageGet(area, legacyKey))?.[legacyKey]) : {}; } catch { legacy = {}; }
+    try { legacy = area ? normalizeReflectionImageStore((await withStepTimeout(storageGet(area, legacyKey), 3000, "旧保存先の画像"))?.[legacyKey]) : {}; } catch { retry = true; }
     const moved: string[] = [];
-    for (const image of Object.values(images)) {
+    for (const stored of Object.values(images)) {
+      let image = stored;
+      if (!image.sha256) {
+        // Old entries can still display a PNG without a digest. Hash its original bytes before asking for a receipt.
+        try { image = { ...stored, sha256: await sha256Hex(pngDataUrlToBytes(stored.imageDataUrl)) }; }
+        catch { failed++; continue; }
+      }
       let onMini = (await relayMarkGet(`i:${questionId}|${image.imageName}`).catch(() => undefined)) === image.sha256;
       if (!onMini) {
         onMini = await relayImage(questionId, image, true);
@@ -4090,7 +4111,7 @@ async function backfillToMini(): Promise<void> {
         await pause();
       }
       // Once the mini holds it, an image still in the full storage.local moves to the page database (read back first).
-      if (onMini && legacy[image.imageName]?.sha256 === image.sha256) {
+      if (onMini && legacy[image.imageName]?.imageDataUrl === image.imageDataUrl) {
         try {
           await pageImagesPut(legacyKey, image.imageName, image);
           const check = normalizeReflectionImageStore(await pageImagesGet(legacyKey));
@@ -4104,15 +4125,16 @@ async function backfillToMini(): Promise<void> {
     }
   }
   console.log("[QB_SUPPORT][relay] backfill done", { sent, failed });
-  if (failed) backfillStarted = false;
+  if (failed || retry) backfillStarted = false;
 }
 
 async function loadReflectionDataForContext(
-  context: ReflectionContext
+  context: ReflectionContext,
+  onImages?: ReflectionImagesChanged
 ): Promise<[QBReflectionRecord | null, QBReflectionImageStore]> {
   const [saved, savedImages] = await Promise.all([
     loadReflectionRecord(context.questionId),
-    loadReflectionImageStore(context.questionId),
+    loadReflectionImageStore(context.questionId, onImages),
   ]);
   const liveQuestionCode = context.info?.id ?? context.snapshot?.id ?? null;
   const legacyQuestionId = context.legacyQuestionId;
@@ -4160,7 +4182,9 @@ async function loadReflectionDataForContext(
 
 function saveReflectionRecord(
   context: ReflectionContext,
-  reflection: string
+  reflection: string,
+  loaded: QBReflectionRecord | null,
+  mirrorToLocal: boolean
 ): Promise<void> {
   const operation = reflectionSaveChain
     .catch(() => undefined)
@@ -4168,8 +4192,12 @@ function saveReflectionRecord(
       const area = webext.storage?.local ?? getStorageArea(false);
       const ipad = imagesInExtensionDb();
       if (!area && !ipad) throw new Error("storage.local is unavailable");
-      const store = await loadReflectionStore().catch(() => ({} as QBReflectionStore));
-      const existing = ipad ? (await loadReflectionRecord(context.questionId)) ?? undefined : store[context.questionId];
+      const store = ipad ? {} : await loadReflectionStore();
+      const current = ipad
+        ? await withStepTimeout(pageCurrentRecordGet<QBReflectionRecord>(context.questionId), 3000, "端末の本文")
+        : store[context.questionId];
+      const existing = ipad && loaded && (!current || String(loaded.updatedAt) > String(current.updatedAt))
+        ? loaded : current;
       const record = buildReflectionRecord({
         questionId: context.questionId,
         url: context.url,
@@ -4183,9 +4211,12 @@ function saveReflectionRecord(
         // iPad (0.1.35): the page database first, then the mini; storage.local only as a best effort (it is full).
         await withStepTimeout(pageRecordPut(context.questionId, record), 5000, "振り返りの保存");
         void relayRecord(record);
-        if (area) {
-          void withStepTimeout(storageSet(area, { [QB_REFLECTION_STORAGE_KEY]: pruneReflectionStore(store) }), 5000, "storage.local")
-            .catch(() => undefined);
+        if (area && mirrorToLocal) {
+          reflectionMirrorChain = reflectionMirrorChain.then(async () => {
+            const mirror = await withStepTimeout(loadReflectionStore(), 3000, "旧保存先の本文");
+            mirror[context.questionId] = record;
+            await withStepTimeout(storageSet(area, { [QB_REFLECTION_STORAGE_KEY]: pruneReflectionStore(mirror) }), 5000, "storage.local");
+          }).catch(() => undefined);
         }
       } else {
         await storageSet(area!, {
@@ -4223,7 +4254,8 @@ function normalizeReflectionImageStore(value: unknown): QBReflectionImageStore {
 }
 
 // Where this question's images were found, shown in the box's footer on the iPad.
-let lastImageSources: { db: number; old: number; dbAnswered: boolean } | null = null;
+type ReflectionImageSources = { db: number; old: number; dbAnswered: boolean; pending: boolean };
+type ReflectionImagesChanged = (images: QBReflectionImageStore, sources: ReflectionImageSources) => void;
 
 // The iPad (Safari) build keeps images in the background's IndexedDB: Safari caps storage.local and the
 // owner hit "Exceeded storage quota" (2026-11-30). The Chrome build, which the Anki pipeline reads, is unchanged.
@@ -4231,47 +4263,41 @@ function imagesInExtensionDb(): boolean {
   return !((getManifest()?.permissions as string[] | undefined) || []).includes("unlimitedStorage");
 }
 
-async function imageStoreMessage(message: Record<string, unknown>, timeoutMs = 10000): Promise<QBReflectionImageStore> {
-  let timer = 0;
-  const response = await Promise.race([
-    sendRuntimeMessage<{ ok?: boolean; store?: unknown; error?: string }>(message).catch(() => undefined),
-    new Promise<undefined>((resolve) => { timer = window.setTimeout(() => resolve(undefined), timeoutMs); }),
-  ]).finally(() => window.clearTimeout(timer));
-  if (!response?.ok) throw new Error(response?.error || "拡張の画像保存先が応答しません");
-  return normalizeReflectionImageStore(response.store);
-}
-
 async function loadReflectionImageStore(
-  questionId: string
+  questionId: string,
+  onChange?: ReflectionImagesChanged,
+  onUnavailable?: () => void
 ): Promise<QBReflectionImageStore> {
-  const storageKey = getReflectionImageStorageKey(questionId);
+  const key = getReflectionImageStorageKey(questionId);
   const area = webext.storage?.local ?? getStorageArea(false);
-  const legacy = async () => {
-    if (!area) return {};
-    try {
-      const stored = await storageGet(area, storageKey);
-      return normalizeReflectionImageStore(stored?.[storageKey]);
-    } catch {
-      return {};
-    }
+  const localRead = area ? storageGet(area, key).then(stored => normalizeReflectionImageStore(stored?.[key])) : Promise.resolve({});
+  if (!imagesInExtensionDb()) return localRead.catch(() => ({}));
+  const incomplete = () => onUnavailable?.();
+  if (!area) incomplete();
+  let old: QBReflectionImageStore = {}, background: QBReflectionImageStore = {}, page: QBReflectionImageStore = {};
+  let pageOk = false, pending = true;
+  const merged = () => ({ ...old, ...background, ...page });
+  const notify = () => onChange?.(merged(), {
+    db: Object.keys(page).length + Object.keys(background).length, old: Object.keys(old).length, dbAnswered: pageOk, pending,
+  });
+  const showPage = (images: Record<string, unknown>) => {
+    page = normalizeReflectionImageStore(images);
+    pageOk = true;
+    notify();
   };
-  if (!imagesInExtensionDb()) return legacy();
-  // The reflection box must always appear. Three places on the iPad, shown together: storage.local (before
-  // 0.1.29), the background's database (0.1.29 to 0.1.32, asked briefly) and the page database (0.1.33 on).
-  const old = await legacy();
-  let page: QBReflectionImageStore = {}, pageOk = true;
-  try {
-    page = normalizeReflectionImageStore(await withStepTimeout(pageImagesGet(storageKey), 3000, "画像の読み出し"));
-  } catch (error) {
-    pageOk = false;
-    console.warn("[QB_SUPPORT][reflection] page image store unavailable", (error as Error)?.message);
-  }
-  let background: QBReflectionImageStore = {};
-  try {
-    background = await imageStoreMessage({ type: "QB_IMAGE_STORE_GET", key: storageKey }, 1500);
-  } catch { /* Most images never went there; the background may not answer. */ }
-  lastImageSources = { db: Object.keys(page).length + Object.keys(background).length, old: Object.keys(old).length, dbAnswered: pageOk };
-  return { ...old, ...background, ...page };
+  // Start all reads together. Display callbacks can still recover a late reply after a bounded consumer has returned.
+  const readLocalImages = withStepTimeout(localRead.then(images => { old = images; notify(); }), 3000, "旧保存先の画像");
+  await Promise.all([
+    readLocalImages.catch(incomplete),
+    withStepTimeout(pageImagesGet(key, showPage, onUnavailable).then(showPage), 3000, "画像の読み出し").catch(incomplete),
+    withStepTimeout(sendRuntimeMessage<{ok?: boolean; store?: unknown}>({type: "QB_IMAGE_STORE_GET", key}).then(reply => {
+      if (reply?.ok) { background = normalizeReflectionImageStore(reply.store); notify(); }
+      else incomplete();
+    }), 1500, "旧拡張の画像").catch(incomplete),
+  ]);
+  pending = false;
+  notify();
+  return merged();
 }
 
 function getReflectionImageName(marker: string): string {
@@ -5298,13 +5324,20 @@ async function saveReflectionImage(
   }
   const sha256 = await sha256Hex(bytes);
   const storageKey = getReflectionImageStorageKey(context.questionId);
-  const store = await loadReflectionImageStore(context.questionId);
+  let allStoresAnswered = true;
+  // Chrome replaces the whole store, so a failed read must stop its write.
+  const store = inDb
+    ? await loadReflectionImageStore(context.questionId, undefined, () => { allStoresAnswered = false; })
+    : normalizeReflectionImageStore((await storageGet(area!, storageKey))?.[storageKey]);
   const duplicate = Object.values(store).find(
     (image) => image.sha256 === sha256
   );
   if (duplicate) return duplicate;
 
-  const baseName = getReflectionImageBaseName(context);
+  // An older tab may still return an unseen numbered PNG. Keep its name free.
+  // The question prefix plus 20 hex digits also fits the UW/mini filename limit.
+  const questionName = getReflectionImageBaseName(context);
+  const baseName = allStoresAnswered ? questionName : `${questionName}_${sha256.slice(0, 20)}`;
   const indexes = Object.values(store)
     .map((image) =>
       Number(
@@ -5353,7 +5386,9 @@ async function saveReflectionImage(
     });
   }
 
-  const verified = await loadReflectionImageStore(context.questionId);
+  const verified = inDb
+    ? normalizeReflectionImageStore(await pageCurrentImagesGet(storageKey))
+    : await loadReflectionImageStore(context.questionId);
   if (
     verified[imageName]?.sha256 !== sha256 ||
     verified[imageName]?.imageDataUrl !== imageDataUrl
@@ -5495,7 +5530,8 @@ function showReflectionNotice(message: string, error = false) {
 function buildReflectionPanel(
   context: ReflectionContext,
   saved: QBReflectionRecord | null,
-  savedImages: QBReflectionImageStore
+  savedImages: QBReflectionImageStore,
+  mirrorToLocal = true
 ): ReflectionPanelElement {
   const container = document.createElement("div") as ReflectionPanelElement;
   container.id = REFLECTION_CONTAINER_ID;
@@ -5592,13 +5628,6 @@ function buildReflectionPanel(
   footer.className = "qb-support-reflection-footer";
   footer.textContent =
     "問題ID・問題文・選択肢・添付画像とともにAnki生成用データとして保存します";
-  if (imagesInExtensionDb() && lastImageSources) {
-    // The iPad tells where its images are (0.1.31): the extension database, the old store, or no answer.
-    footer.textContent += lastImageSources.dbAnswered
-      ? `（画像: 新しい保存先 ${lastImageSources.db}枚・元の保存先 ${lastImageSources.old}枚）`
-      : `（画像: 新しい保存先が応答しません・元の保存先 ${lastImageSources.old}枚）`;
-  }
-
   let saveTimer: number | null = null;
   let lastSavedText = saved?.reflection ?? "";
   let attachmentChain: Promise<void> = Promise.resolve();
@@ -5621,7 +5650,7 @@ function buildReflectionPanel(
       return;
     }
     try {
-      await saveReflectionRecord(context, value);
+      await saveReflectionRecord(context, value, saved, mirrorToLocal);
       lastSavedText = value;
       setStatus("保存済み");
     } catch (error) {
@@ -5707,7 +5736,7 @@ function buildReflectionPanel(
           const nextValue = latest.includes(marker)
             ? latest
             : `${latest}${latest ? "\n\n" : ""}${marker}`;
-          await saveReflectionRecord(context, nextValue);
+          await saveReflectionRecord(context, nextValue, saved, mirrorToLocal);
           lastSavedText = nextValue;
           showReflectionNotice(
             "問題切替前の振り返りへ画像を保存しました。",
@@ -5727,6 +5756,7 @@ function buildReflectionPanel(
           image,
           insertionRange
         );
+        node.dataset.savedHere = "true";
         if (!alreadyPresent) insertedNodes.push(node);
         insertionRange = getReflectionEditorSelectionRange(editor);
         console.log("[QB_SUPPORT][reflection] image stored", {
@@ -5929,6 +5959,24 @@ function removeReflectionPanel(reason: string) {
   });
 }
 
+function updateReflectionThumbnails(panel: HTMLElement, images: QBReflectionImageStore) {
+  for (const node of Array.from(panel.querySelectorAll<HTMLElement>(".qb-support-reflection-inline-image"))) {
+    const image = images[node.dataset.imageName ?? ""];
+    if (image && !node.dataset.savedHere && node.querySelector("img")?.getAttribute("src") !== image.imageDataUrl) {
+      setReflectionInlineImageSource(node, image);
+    }
+  }
+}
+
+function updateReflectionImageFooter(panel: HTMLElement, sources: ReflectionImageSources | null) {
+  const footer = panel.querySelector<HTMLElement>(".qb-support-reflection-footer");
+  if (!footer || !sources) return;
+  footer.dataset.label ??= footer.textContent ?? "";
+  footer.textContent = footer.dataset.label + (sources.dbAnswered
+    ? `（画像: 新しい保存先 ${sources.db}枚・元の保存先 ${sources.old}枚）`
+    : `（画像: 新しい保存先${sources.pending ? "を確認中" : "が応答しません"}・元の保存先 ${sources.old}枚）`);
+}
+
 async function syncReflectionPanel(reason: string) {
   if (window !== window.top || (!isQbHost() && !isMoshiHost())) return;
   const context = getReflectionContext();
@@ -5952,23 +6000,81 @@ async function syncReflectionPanel(reason: string) {
   if (existing) removeReflectionPanel("question-changed");
   reflectionRenderQuestionId = context.questionId;
   try {
-    const [saved, savedImages] = await loadReflectionDataForContext(context);
+    let panel: HTMLElement | null = null;
+    let images: QBReflectionImageStore = {};
+    let sources: ReflectionImageSources | null = null;
+    const onImages: ReflectionImagesChanged = (available, counts) => {
+      images = available;
+      sources = counts;
+      if (panel?.isConnected) {
+        updateReflectionThumbnails(panel, images);
+        updateReflectionImageFooter(panel, counts);
+      }
+    };
+    let saved: QBReflectionRecord | null;
+    let mirrorToLocal = true;
+    if (imagesInExtensionDb() && !context.legacyQuestionId) {
+      // The temporary view has no input or autosave handlers. Once text is reconciled, later
+      // image arrivals update only existing marker nodes, preserving edits, selection and focus.
+      const preview = document.createElement("div");
+      preview.id = REFLECTION_CONTAINER_ID;
+      preview.dataset.questionId = context.questionId;
+      preview.setAttribute("aria-busy", "true");
+      const status = document.createElement("div");
+      status.className = "qb-support-reflection-head";
+      status.textContent = "振り返りを読み込み中…";
+      const body = document.createElement("div");
+      body.className = "qb-support-reflection-editor";
+      preview.append(status, body);
+      placement.parent.insertBefore(preview, placement.before);
+      panel = preview;
+      let previewRecord: QBReflectionRecord | null = null;
+      void loadReflectionImageStore(context.questionId, onImages).catch(() => undefined);
+      let useDisplayed: (record: QBReflectionRecord | null) => void;
+      const editDisplayed = new Promise<QBReflectionRecord | null>(resolve => { useDisplayed = resolve; });
+      const slow = window.setTimeout(() => {
+        if (!preview.isConnected) return;
+        status.textContent = "すべての保存先の本文をまだ確認できていません。";
+        const edit = document.createElement("button");
+        edit.textContent = "表示中の内容で編集";
+        edit.onclick = () => { mirrorToLocal = false; useDisplayed(previewRecord); };
+        status.appendChild(edit);
+      }, 3000);
+      try {
+        const reconciled = loadReflectionRecord(context.questionId, record => {
+          if (!preview.isConnected || (previewRecord && String(previewRecord.updatedAt) > String(record.updatedAt))) return;
+          if (previewRecord?.reflection !== record.reflection) setReflectionEditorMarkdown(body, record.reflection, images);
+          previewRecord = record;
+        });
+        saved = await Promise.race([reconciled, editDisplayed]);
+      } catch {
+        if (preview.isConnected) {
+          status.textContent = "保存した振り返りを確認できません。";
+          const retry = document.createElement("button");
+          retry.textContent = "再読み込み";
+          retry.onclick = () => { preview.remove(); void syncReflectionPanel("retry"); };
+          status.appendChild(retry);
+        }
+        return;
+      } finally {
+        window.clearTimeout(slow);
+      }
+      if (!preview.isConnected) return;
+      preview.remove();
+    } else {
+      // Moshi ownership checks must complete before displaying either text or attachments.
+      [saved, images] = await loadReflectionDataForContext(context, (_images, counts) => { sources = counts; });
+    }
     const liveContext = getReflectionContext();
     const livePlacement = getReflectionPlacement();
-    if (
-      !liveContext ||
-      liveContext.questionId !== context.questionId ||
-      !livePlacement
-    ) {
-      return;
-    }
-    const current = document.getElementById(
-      REFLECTION_CONTAINER_ID
-    ) as ReflectionPanelElement | null;
+    if (!liveContext || liveContext.questionId !== context.questionId || !livePlacement) return;
+    const current = document.getElementById(REFLECTION_CONTAINER_ID);
     if (current?.dataset.questionId === context.questionId) return;
     if (current) removeReflectionPanel("replace-stale-panel");
 
-    const container = buildReflectionPanel(liveContext, saved, savedImages);
+    const container = buildReflectionPanel(liveContext, saved, images, mirrorToLocal);
+    panel = container;
+    updateReflectionImageFooter(panel, sources);
     livePlacement.parent.insertBefore(container, livePlacement.before);
     // iPad: what the mini has not confirmed yet goes over a little at a time (UW Support relays it).
     if (imagesInExtensionDb()) window.setTimeout(() => void backfillToMini().catch(() => { backfillStarted = false; }), 8000);

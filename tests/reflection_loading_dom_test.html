@@ -1,0 +1,125 @@
+<!doctype html><meta charset="utf-8"><title>QB reflection loading and question snapshot</title>
+<pre id="result">RUNNING</pre>
+<main class="question-container">
+  <div class="question-wrapper"><div class="header"><span>111A1</span></div></div>
+  <p>設問本文 <img alt="図1"></p>
+  <ul class="single-answer-options"><li><div class="ans">a. 選択肢</div></li></ul>
+  <section id="resultcontent">解説</section>
+</main>
+<script src="_qbdom.js"></script>
+<script>
+(async () => {
+  const result = document.getElementById('result');
+  const assert = (ok, why) => { if (!ok) throw Error(why); };
+  const until = async (fn, label, timeout = 6500) => {
+    const start = performance.now();
+    while (!fn()) { if (performance.now() - start > timeout) throw Error(label); await new Promise(r => setTimeout(r, 15)); }
+    return fn();
+  };
+  const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+  const png = color => {
+    const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d'); ctx.fillStyle = color; ctx.fillRect(0, 0, 1, 1); return canvas.toDataURL('image/png');
+  };
+  const pageUrl = new URL('https://qb.medilink-study.com/?question_id=a');
+  const key = 'qb_support_reflections_v1', prefix = 'qb_support_reflection_images_v1:';
+  const first = 'QB_111A1_reflection_1.png', second = 'QB_111A1_reflection_2.png';
+  const image = (id, name, url) => ({ questionId: id, imageName: name, imageDataUrl: url });
+  const record = (id, reflection, day) => ({ questionId: id, reflection, updatedAt: '2026-12-' + day, createdAt: '2026-01-01' });
+  const text = '端末の本文\n![[' + first + ']]\n![[' + second + ']]';
+  const editor = () => document.querySelector('#qb-support-reflection [contenteditable=true]');
+  const thumb = name => document.querySelector('#qb-support-reflection [data-image-name="' + name + '"] img');
+  const input = el => el.dispatchEvent(new Event('input', { bubbles: true }));
+  const request = q => new Promise((resolve, reject) => { q.onsuccess = () => resolve(q.result); q.onerror = () => reject(q.error); });
+  try {
+    const source = await (await fetch('../extension/content.js')).text();
+    const open = indexedDB.open('qb_support_reflections', 1);
+    open.onupgradeneeded = () => { for (const store of ['questions','records','relay']) open.result.createObjectStore(store); };
+    const db = await request(open);
+    const pagePng = png('red'), oldPng = png('blue');
+    const tx = db.transaction(['records','questions'], 'readwrite');
+    tx.objectStore('records').put(record('a', text, '01'), 'a');
+    tx.objectStore('records').put(record('b', '次の問題', '01'), 'b');
+    tx.objectStore('questions').put({ [first]: image('a', first, pagePng) }, prefix + 'a');
+    await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = reject; });
+
+    const main = document.querySelector('main');
+    const urls = [1,2,3,4].map(i => new URL('synthetic-exam-' + i + '.png',location.href).href);
+    const firstImg = main.querySelector('img'); firstImg.src = urls[0];
+    for (const src of urls.slice(1)) { const img = document.createElement('img'); img.src = src; firstImg.parentNode.append(img); }
+    const snapshot = () => {
+      const {questionText,optionTexts,imageUrls,tags} = QBQuestion.extractQuestionSnapshot(document,pageUrl.href);
+      return {questionText,optionTexts,imageUrls,tags};
+    };
+    const clean = snapshot();
+    const notes = document.createElement('section'); notes.id = 'uw-support-qb-soumatome';
+    notes.innerHTML = '<img alt="ノートのページ">ノートの本文'; notes.querySelector('img').src = oldPng;
+    firstImg.after(notes);
+    const citation = document.createElement('span'); citation.dataset.uwSupportQbSources = 'A'; citation.textContent = '出典の説明';
+    main.querySelector('li').append(citation);
+    const clone = Element.prototype.cloneNode;
+    Element.prototype.cloneNode = () => { throw Error('snapshot cloned the question or a note image'); };
+    try {
+      assert(JSON.stringify(snapshot()) === JSON.stringify(clean) && clean.imageUrls.join() === urls.join(), 'extension content leaked into snapshot');
+    } finally { Element.prototype.cloneNode = clone; }
+
+    const oldText = deferred(), oldImages = deferred(), bg = deferred(), unreadText = deferred();
+    let readText = oldText, mirrorWrites = 0;
+    const api = { storage: { local: {
+      get: async k => k === key ? readText.promise : k === prefix+'a' ? oldImages.promise : k === prefix+'c' ? {[k]:{[first]:image('c',first,oldPng)}} : {},
+      set: async data => { if (key in data) mirrorWrites++; }
+    } }, runtime: { id: 'fixture', getManifest: () => ({ version:'test',permissions:['storage'] }),
+      onMessage:{ addListener() {} }, sendMessage: async m => m.type === 'QB_IMAGE_STORE_GET' && m.key === prefix+'a' ? bg.promise : {ok:true,store:{}}
+    } };
+    const started = performance.now();
+    new Function('location', 'globalThis', source)(pageUrl, { chrome: api });
+    await until(() => thumb(first)?.src === pagePng, 'current PNG held behind old storage');
+    const previewMs = Math.round(performance.now() - started);
+    assert(!editor() && document.querySelector('#qb-support-reflection').textContent.includes('端末の本文'), 'preview must show text without autosaving');
+    oldText.resolve({[key]: {a: record('a', text.replace('端末の本文','より新しい旧保存分'), '02')}});
+    await until(editor, 'editor waited for old attachments');
+    const editableMs = Math.round(performance.now() - started);
+    assert(editor().textContent.includes('より新しい旧保存分'), 'newest record did not win');
+    const originalEditor = editor(); originalEditor.focus();
+    const typed = document.createTextNode('入力中'); originalEditor.append(typed);
+    const range = document.createRange(); range.setStart(typed,2); range.collapse(true);
+    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); input(originalEditor);
+    // Let the compatibility read exceed its normal 1.5 s budget while typing.
+    await new Promise(r => setTimeout(r, 1600));
+    bg.resolve({ok:true,store:{[first]:image('a',first,oldPng),[second]:image('a',second,oldPng)}});
+    await until(() => thumb(second)?.src === oldPng, 'older-only attachment missing');
+    assert(thumb(first).src === pagePng && editor() === originalEditor && document.activeElement === originalEditor &&
+      sel.anchorNode === typed && sel.anchorOffset === 2 && typed.isConnected, 'hydration overwrote the edit, caret or higher priority image');
+    thumb(second).click();
+    assert(document.querySelector('#qb-support-reflection-lightbox img')?.src === oldPng, 'lightbox changed PNG bytes');
+    document.querySelector('#qb-support-reflection-lightbox').click();
+    await until(() => mirrorWrites, 'first edit did not persist');
+    const persisted = await request(db.transaction('records').objectStore('records').get('a'));
+    assert(persisted.reflection.includes('入力中') && persisted.reflection.includes(second) && persisted.createdAt === '2026-01-01', 'save lost edit, marker or record metadata');
+
+    readText = unreadText; pageUrl.searchParams.set('question_id','b');
+    main.querySelector('#resultcontent').append(document.createTextNode(' 次'));
+    const button = await until(() => [...document.querySelectorAll('#qb-support-reflection button')].find(b => b.textContent === '表示中の内容で編集'), 'unavailable store offered no local editing path');
+    const count = mirrorWrites; button.click();
+    await until(editor,'could not edit recovered page copy');
+    oldImages.resolve({[prefix+'a']:{[second]:image('a',second,pagePng)}});
+    editor().append(document.createTextNode('編集済')); input(editor());
+    let changed;
+    for (let i=0;i<100;i++) {
+      changed = await request(db.transaction('records').objectStore('records').get('b'));
+      if (changed?.reflection.includes('編集済')) break;
+      await new Promise(r=>setTimeout(r,30));
+    }
+    assert(changed?.reflection === '次の問題\n編集済' && !thumb(second) && mirrorWrites === count,'late data crossed questions or blind mirror write '+JSON.stringify([changed?.reflection,!!thumb(second),mirrorWrites,count]));
+    assert(JSON.stringify(snapshot().imageUrls) === JSON.stringify(urls), 'panel or preview displaced an exam image');
+    readText = deferred();
+    pageUrl.searchParams.set('question_id','c'); main.querySelector('#resultcontent').append(' 旧');
+    await until(() => document.querySelector('#qb-support-reflection[data-question-id="c"]'),'missing legacy view');
+    assert(!editor(),'editable blank before legacy-only record resolved');
+    readText.resolve({[key]:{c:record('c','旧保存分だけ\n![[' + first + ']]','01')}});
+    await until(() => editor()?.textContent.includes('旧保存分だけ') && thumb(first)?.src===oldPng,'legacy-only note or PNG lost');
+    assert(mirrorWrites === count,'reading a legacy-only record must not write it back');
+    result.textContent = 'PASS current-first text and original PNG, newer legacy record, legacy-only attachment, caret, lightbox, navigation, save/readback and clean question snapshot; preview='+previewMs+'ms editor='+editableMs+'ms';
+  } catch (e) { result.textContent = 'FAIL '+e.message+'\n'+e.stack; }
+})();
+</script>
