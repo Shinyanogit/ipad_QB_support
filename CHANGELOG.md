@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 2026-12-07　QチャットのAPI切替調査
+
+- QB独自チャットと、併用時のQキーで開くUWチャットの経路を確認した。UWの現行版は、枠切れ後も次ターンでサブスクへ再送することを再現。QBの型検査・既存テストが通過。0.1.41の取り込み、会話単位の切替実装と検証は未完了。[調査と検証条件](docs/audits/2026-12-07-q-chat-fallback.md)
+
 ## 2026-12-07 — QB Support 0.1.40
 
 - [QB #3](https://github.com/Shinyanogit/ipad_QB_support/pull/3) を main にマージ済み（`ebff1336`、検証したPR先端 `450519ea`）。
