@@ -5622,6 +5622,28 @@ ${serializeReflectionList(nested, depth + 1)}`;
     placeCaretAfterNode(trailingSpace);
     return node;
   }
+  function looksLikeReflectionMarkdown(text) {
+    return /\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|<u>[^<\n]+<\/u>|^\s*(?:[-*+]|\d+[.)])\s+\S|^#{1,6}\s+\S/m.test(text);
+  }
+  function insertReflectionMarkdown(editor, text, range) {
+    const source = String(text || "").replace(/\r\n?/g, "\n").replace(/^#{1,6}\s+(.+?)\s*#*\s*$/gm, "**$1**").replace(/\n+$/, "");
+    const holder = document.createElement("div");
+    const oneLine = !source.includes("\n") && !parseReflectionMarkdownListLine(source);
+    if (oneLine) appendReflectionEditorInline(holder, source);
+    else appendReflectionEditorMarkdown(holder, source);
+    const nodes = Array.from(holder.childNodes);
+    if (!nodes.length) return;
+    const fragment = document.createDocumentFragment();
+    nodes.forEach((node) => fragment.appendChild(node));
+    if (range && (editor.contains(range.startContainer) || range.startContainer === editor) && (editor.contains(range.endContainer) || range.endContainer === editor)) {
+      range.deleteContents();
+      range.insertNode(fragment);
+    } else {
+      editor.appendChild(fragment);
+    }
+    placeCaretAfterNode(nodes[nodes.length - 1]);
+    editor.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  }
   function insertReflectionText(editor, text, range) {
     const node = document.createTextNode(text);
     if (range && (editor.contains(range.startContainer) || range.startContainer === editor) && (editor.contains(range.endContainer) || range.endContainer === editor)) {
@@ -6136,7 +6158,14 @@ ${serializeReflectionList(nested, depth + 1)}`;
       const plainText = event.clipboardData?.getData("text/plain") ?? "";
       const htmlImageSources = getImageSourcesFromHtml(html);
       const mayContainAsyncImage = types.includes("Files") || htmlImageSources.length > 0;
-      if (!mayContainAsyncImage) return;
+      if (!mayContainAsyncImage) {
+        if (plainText && looksLikeReflectionMarkdown(plainText)) {
+          event.preventDefault();
+          event.stopPropagation();
+          insertReflectionMarkdown(editor, plainText, getReflectionEditorSelectionRange(editor));
+        }
+        return;
+      }
       const range = getReflectionEditorSelectionRange(editor);
       event.preventDefault();
       event.stopPropagation();
