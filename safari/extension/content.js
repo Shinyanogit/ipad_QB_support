@@ -5095,6 +5095,25 @@ ${expl}`].filter(Boolean).join("\n\n");
     { open: "~~", close: "~~", tagName: "s" },
     { open: "*", close: "*", tagName: "em" }
   ];
+  var REFLECTION_PICTURE = "!\\[\\[QB_[A-Za-z0-9_-]+_reflection_\\d+\\.png(?:\\|[^\\]]*)?\\]\\]";
+  var REFLECTION_FORMAT_BREAK = new RegExp(`(\\n|${REFLECTION_PICTURE})`);
+  var REFLECTION_WRAPPED_PICTURES = new RegExp(
+    `^((?:<u>|~~|\\*)+)((?:${REFLECTION_PICTURE}[ \\t]*)+)\\n?[ \\t]*((?:</u>|~~|\\*)+)[ \\t]*$`,
+    "gm"
+  );
+  var REFLECTION_LEFTOVER_CLOSERS = new RegExp(
+    `^((?:${REFLECTION_PICTURE}[ \\t]*)+)\\n[ \\t]*(?:~~|\\*)*</u>(?:</u>|~~|\\*)*[ \\t]*$`,
+    "gm"
+  );
+  function stripReflectionPictureMarks(source) {
+    return source.replace(
+      REFLECTION_WRAPPED_PICTURES,
+      (full, open, pictures, close) => {
+        const mirror = (open.match(/<u>|~~|\*/g) ?? []).reverse().map((mark) => mark === "<u>" ? "</u>" : mark).join("");
+        return close === mirror ? pictures.trimEnd() : full;
+      }
+    ).replace(REFLECTION_LEFTOVER_CLOSERS, "$1");
+  }
   function isReflectionFormatOpening(source, index, format) {
     if (format.open === "<u>") return true;
     const next = source[index + format.open.length];
@@ -5225,7 +5244,9 @@ ${expl}`].filter(Boolean).join("\n\n");
   }
   function setReflectionEditorMarkdown(editor, markdown, images = {}) {
     editor.textContent = "";
-    const source = String(markdown || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const source = stripReflectionPictureMarks(
+      String(markdown || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+    );
     const imageMap = getReflectionImageMap(images);
     appendReflectionEditorMarkdown(
       editor,
@@ -5266,7 +5287,14 @@ ${expl}`].filter(Boolean).join("\n\n");
     const nextFormats = new Set(activeFormats);
     nextFormats.add(format.key);
     const inner = Array.from(node.childNodes).map((child) => serializeReflectionInlineNode(child, nextFormats)).join("");
-    return inner.trim() ? `${format.open}${inner}${format.close}` : inner;
+    if (!REFLECTION_FORMAT_BREAK.test(inner)) {
+      return inner.trim() ? `${format.open}${inner}${format.close}` : inner;
+    }
+    return inner.split(REFLECTION_FORMAT_BREAK).map((part, index) => {
+      if (index % 2) return part;
+      const [, before, text, after] = part.match(/^(\s*)([\s\S]*?)(\s*)$/);
+      return text ? `${before}${format.open}${text}${format.close}${after}` : part;
+    }).join("");
   }
   function serializeReflectionList(list, depth) {
     const ordered = list.tagName === "OL";
@@ -5621,6 +5649,28 @@ ${serializeReflectionList(nested, depth + 1)}`;
     setReflectionEditorEmptyState(editor);
     placeCaretAfterNode(trailingSpace);
     return node;
+  }
+  function looksLikeReflectionMarkdown(text) {
+    return /\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|<u>[^<\n]+<\/u>|^\s*(?:[-*+]|\d+[.)])\s+\S|^#{1,6}\s+\S/m.test(text);
+  }
+  function insertReflectionMarkdown(editor, text, range) {
+    const source = String(text || "").replace(/\r\n?/g, "\n").replace(/^#{1,6}\s+(.+?)\s*#*\s*$/gm, "**$1**").replace(/\n+$/, "");
+    const holder = document.createElement("div");
+    const oneLine = !source.includes("\n") && !parseReflectionMarkdownListLine(source);
+    if (oneLine) appendReflectionEditorInline(holder, source);
+    else appendReflectionEditorMarkdown(holder, source);
+    const nodes = Array.from(holder.childNodes);
+    if (!nodes.length) return;
+    const fragment = document.createDocumentFragment();
+    nodes.forEach((node) => fragment.appendChild(node));
+    if (range && (editor.contains(range.startContainer) || range.startContainer === editor) && (editor.contains(range.endContainer) || range.endContainer === editor)) {
+      range.deleteContents();
+      range.insertNode(fragment);
+    } else {
+      editor.appendChild(fragment);
+    }
+    placeCaretAfterNode(nodes[nodes.length - 1]);
+    editor.dispatchEvent(new InputEvent("input", { bubbles: true }));
   }
   function insertReflectionText(editor, text, range) {
     const node = document.createTextNode(text);
@@ -6136,7 +6186,14 @@ ${serializeReflectionList(nested, depth + 1)}`;
       const plainText = event.clipboardData?.getData("text/plain") ?? "";
       const htmlImageSources = getImageSourcesFromHtml(html);
       const mayContainAsyncImage = types.includes("Files") || htmlImageSources.length > 0;
-      if (!mayContainAsyncImage) return;
+      if (!mayContainAsyncImage) {
+        if (plainText && looksLikeReflectionMarkdown(plainText)) {
+          event.preventDefault();
+          event.stopPropagation();
+          insertReflectionMarkdown(editor, plainText, getReflectionEditorSelectionRange(editor));
+        }
+        return;
+      }
       const range = getReflectionEditorSelectionRange(editor);
       event.preventDefault();
       event.stopPropagation();

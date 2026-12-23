@@ -4372,6 +4372,36 @@ const REFLECTION_INLINE_FORMATS: ReflectionInlineFormat[] = [
   { open: "*", close: "*", tagName: "em" },
 ];
 
+const REFLECTION_PICTURE =
+  "!\\[\\[QB_[A-Za-z0-9_-]+_reflection_\\d+\\.png(?:\\|[^\\]]*)?\\]\\]";
+// A format never spans a picture or a line break.
+const REFLECTION_FORMAT_BREAK = new RegExp(`(\\n|${REFLECTION_PICTURE})`);
+// Saved before the serializer kept to that: a line of marks and pictures ("<u>**![[x.png]]") with the closing marks
+// on the next line ("**</u>"), and closing marks left alone on the line after a line of pictures.
+const REFLECTION_WRAPPED_PICTURES = new RegExp(
+  `^((?:<u>|~~|\\*)+)((?:${REFLECTION_PICTURE}[ \\t]*)+)\\n?[ \\t]*((?:</u>|~~|\\*)+)[ \\t]*$`,
+  "gm"
+);
+const REFLECTION_LEFTOVER_CLOSERS = new RegExp(
+  `^((?:${REFLECTION_PICTURE}[ \\t]*)+)\\n[ \\t]*(?:~~|\\*)*</u>(?:</u>|~~|\\*)*[ \\t]*$`,
+  "gm"
+);
+
+function stripReflectionPictureMarks(source: string): string {
+  return source
+    .replace(
+      REFLECTION_WRAPPED_PICTURES,
+      (full: string, open: string, pictures: string, close: string) => {
+        const mirror = (open.match(/<u>|~~|\*/g) ?? [])
+          .reverse()
+          .map((mark) => (mark === "<u>" ? "</u>" : mark))
+          .join("");
+        return close === mirror ? pictures.trimEnd() : full;
+      }
+    )
+    .replace(REFLECTION_LEFTOVER_CLOSERS, "$1");
+}
+
 function isReflectionFormatOpening(
   source: string,
   index: number,
@@ -4571,9 +4601,11 @@ export function setReflectionEditorMarkdown(
   images: QBReflectionImageStore = {}
 ) {
   editor.textContent = "";
-  const source = String(markdown || "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n");
+  const source = stripReflectionPictureMarks(
+    String(markdown || "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n")
+  );
   const imageMap = getReflectionImageMap(images);
   appendReflectionEditorMarkdown(editor, source, (marker, imageName) =>
     createReflectionInlineImageNode(marker, imageMap.get(imageName))
@@ -4624,7 +4656,21 @@ function serializeReflectionInlineNode(
   const inner = Array.from(node.childNodes)
     .map((child) => serializeReflectionInlineNode(child, nextFormats))
     .join("");
-  return inner.trim() ? `${format.open}${inner}${format.close}` : inner;
+  if (!REFLECTION_FORMAT_BREAK.test(inner)) {
+    return inner.trim() ? `${format.open}${inner}${format.close}` : inner;
+  }
+  // Close before each picture and line break, reopen only around text, and keep the spaces at its ends outside the
+  // marks ("**word **" would not load as bold).
+  return inner
+    .split(REFLECTION_FORMAT_BREAK)
+    .map((part, index) => {
+      if (index % 2) return part;
+      const [, before, text, after] = part.match(/^(\s*)([\s\S]*?)(\s*)$/)!;
+      return text
+        ? `${before}${format.open}${text}${format.close}${after}`
+        : part;
+    })
+    .join("");
 }
 
 function serializeReflectionList(

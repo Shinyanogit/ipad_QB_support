@@ -1,0 +1,77 @@
+<!doctype html><meta charset="utf-8"><title>QB reflection: no emphasis marks around a picture</title>
+<pre id="result">RUNNING</pre>
+<main class="question-container"><div class="question-wrapper"><div class="header"><span>111A1</span></div></div>
+<p>合成設問</p><section id="resultcontent">解説</section></main>
+<script>
+(async () => {
+  const out = document.getElementById('result');
+  const until = async (fn, what, timeout = 8000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      const value = await fn();
+      if (value) return value;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    throw Error(what + ' timed out');
+  };
+  const id = 'picture-marks-test', key = 'qb_support_reflection_images_v1:' + id, recordsKey = 'qb_support_reflections_v1';
+  const name = 'QB_111A1_reflection_1.png', marker = '![[' + name + ']]';
+  const problems = [];
+  const check = (ok, label) => { if (!ok) problems.push(label); };
+  try {
+    const c = document.createElement('canvas'); c.width = c.height = 4;
+    const g = c.getContext('2d'); g.fillStyle = 'blue'; g.fillRect(0, 0, 4, 4);
+    const png = c.toDataURL('image/png');
+    // The shape the editor used to save: marks opened before the picture, closed alone on the next line.
+    const old = '前の文\n<u>**' + marker + '\n**</u>\n後の文';
+    const store = { [recordsKey]: { [id]: { questionId: id, reflection: old, updatedAt: '2026-12-01' } },
+      [key]: { [name]: { questionId: id, imageName: name, imageDataUrl: png } } };
+    let saved = '';
+    const api = { storage: { local: { get: async k => ({ [k]: store[k] }), set: async patch => {
+        Object.assign(store, patch);
+        if (patch[recordsKey]?.[id]) saved = patch[recordsKey][id].reflection;
+      } } },
+      runtime: { id: 'qb-fixture', getManifest: () => ({ version: 'test', permissions: ['storage'] }),
+        onMessage: { addListener() {} }, sendMessage: async () => ({ ok: true, store: {} }) } };
+    const src = await (await fetch('../extension/content.js')).text();
+    new Function('location', 'globalThis', src)(new URL('https://qb.medilink-study.com/?question_id=' + id), { chrome: api });
+    const ed = await until(() => document.querySelector('#qb-support-reflection [contenteditable=true]'), 'editor');
+    const picture = await until(() => ed.querySelector('[data-image-name="' + name + '"]'), 'picture in the editor');
+
+    // Load: the old shape shows the picture alone, with no marks left as text.
+    check(!/\*\*|<\/?u>/.test(ed.textContent), 'load left marks as text: ' + JSON.stringify(ed.textContent));
+    check(!picture.closest('u, b, strong'), 'load put the picture inside a format');
+    check(ed.textContent.includes('前の文') && ed.textContent.includes('後の文'), 'load lost text: ' + JSON.stringify(ed.textContent));
+
+    const save = async (build, has) => {
+      ed.textContent = '';
+      build();
+      saved = '';
+      ed.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      return until(() => saved.includes(has) && saved, 'save with ' + has);
+    };
+    const line = html => { const div = document.createElement('div'); div.innerHTML = html; ed.append(div); return div; };
+
+    // Save: what Chrome leaves when the format of the line above carries into the line where a picture is pasted.
+    let text = await save(() => {
+      line('<u><b>下線太字</b></u>');
+      const inner = line('<u><b><br></b></u>').querySelector('b');
+      inner.prepend(picture);
+    }, '下線太字');
+    const lines = text.split('\n');
+    check(lines.includes('<u>**下線太字**</u>'), 'save lost the format of the text line: ' + JSON.stringify(text));
+    check(lines.includes(marker), 'save did not leave the picture alone on its line: ' + JSON.stringify(text));
+    check(!lines.some(l => /^(?:\*\*|<\/?u>|~~|\*)+$/.test(l.trim())), 'save left a line of marks: ' + JSON.stringify(text));
+
+    // Save: bold that runs across a picture inside one line closes before it and reopens after it.
+    text = await save(() => {
+      const bold = line('<b>前 </b>').querySelector('b');
+      bold.append(picture, ' 後');
+    }, '後');
+    check(text === '**前** ' + marker + ' **後**', 'save across a picture in one line: ' + JSON.stringify(text));
+
+    out.textContent = problems.length ? 'FAIL ' + problems.join('\n')
+      : 'PASS old wrapped picture loads without marks; a picture inside inherited underline and bold saves alone on its line; bold across a picture closes and reopens';
+  } catch (e) { out.textContent = 'FAIL ' + [...problems, e.message].join('\n') + '\n' + e.stack; }
+})();
+</script>

@@ -82,14 +82,14 @@ Air もケーブルも使わずに、QB Support と UW Support を mini で署�
 - 署名: mini の Xcode に Apple ID は無いが、USMLE_qbank_web の `app/scripts/mini_signing.py` がチームの App Store Connect API キー（U7JT3699P2）で作った開発証明書（チーム 8WSQBQX6C5、2027-10-09 まで）が鍵束 `~/Library/Keychains/qbank-build.keychain-db` にある。これを使い回し、バンドルIDごとに `mini <バンドルID>` という開発プロファイルを API で作る。手動署名で `PROVISIONING_PROFILE_SPECIFIER=mini $(PRODUCT_BUNDLE_IDENTIFIER)` を渡すので、アプリと機能拡張がそれぞれのプロファイルを使う
 - 同じチームとバンドルIDなので、Air で入れたアプリの上書きになり、App Group のデータは残る
 - 使い方（PyJWT のある `/opt/anaconda3/bin/python3`）: `scripts/mini_install.py status`（読むだけ）、`setup`（足りないプロファイルを作って mini に置く）、`link [qb|uw]`（ビルドしてリンクで配る。省略で両方）、`install [qb|uw]`（ビルドして devicectl で入れる）。`build`／`link`／`install` は、mini にプロファイルが無ければ先に `setup` を走らせる
-- **普段は `link`**（ケーブルも同じ Wi-Fi も要らない）: 署名したアプリを IPA にまとめ、https://mini.taild5aa65.ts.net:19795/ で tailnet 内だけに配る（Funnel は使わない。UW Support には Gemini キーが入っている）。本人は iPad の Safari でそのページを開き、各ボタンを押して「インストール」を押すだけ。両方の IPA が取られたら配信を止め、`tailscale serve` の設定も消す。iPad の Tailscale はオンにしておく
+- **普段は `link`**（ケーブルも同じ Wi-Fi も要らない）: 署名したアプリを IPA にまとめ、https://mini.taild5aa65.ts.net:19795/ で tailnet 内だけに配る（Funnel は使わない。UW Support には Gemini キーが入っている）。本人は iPad の Safari でそのページを開き、各ボタンを押して「インストール」を押すだけ。配信は始めてから2時間で止まり、`tailscale serve` の設定も消える（2026-11-22 と 11-23 に、取られた直後に止めるとインストールが読み込み中のまま進まなかったので、取られても止めない）。iPad の Tailscale はオンにしておく
 - UW Support は `../../USMLE_support/safari/gemini_api_key.txt`（gitignore）の Gemini キーを埋め込む。2026-11-04 に Air から mini へ置いた
 - `install` は devicectl を使うので、iPad が mini と同じネットワーク（マルチキャストが通るもの）にいるか、ケーブルでつながっている時だけ。施設の Wi-Fi はマルチキャストを止めることが多く、2026-11-04 の Air の Wi-Fi（10.100.x.x/16）でも Bonjour の探索に自分以外が何も見えず、Wi-Fi 越しには見つけられなかった。mini は iPad とペアリング済み
 - 2026-11-04 の準備: 本人が最新の Program License Agreement に同意した（それまで API は `403 PLA_NOT_ACCEPTED`）。`setup` で QB Support の App ID 2つ（`com.shinyyama.qb-support` と `.extension`）を登録し、4つのプロファイルを作った（2027-11-04 まで）。QB Support は Air でチーム共通のワイルドカードのプロファイル（`8WSQBQX6C5.*`）で署名されていたので、明示の App ID が無かった。`setup` は未登録のバンドルIDを自分で登録する。プロファイルが切れる前に `setup` をやり直す
 - 同意の後の確かめ方: `setup` の後の `status` で、UW Support の2つのプロファイルの application-groups に `group.com.shinyyama.uwsupport` が出ること（QB Support は空でよい）。空なら開発者サイトで `com.shinyyama.uwsupport` と `.extension` の App ID に App Groups を付け、その2つのプロファイルを消して `setup` をやり直す。最初は entitlements の無い `install qb` で全体の流れを確かめる
 - 無効になった同名のプロファイルが残っていると、`setup` が同じ名前で作り直し、xcodebuild が名前の重複で迷う。先に開発者サイトで古い方を消す
 - 確認済み（2026-11-04）: mini で両アプリを署名してビルドでき、`codesign --verify --deep --strict` が通る。アプリと機能拡張がそれぞれ `mini <バンドルID>` で署名され、UW Support の2つには App Group が入る。`link` のページ、設定ファイル、tailnet 越しの取得、両方送りきった後の自動停止、中断時の `tailscale serve` の後片付けも確認した。リンクから iPad に入れるところは、本人が押した時に確かめる
-- `link` の完了判定は IPA を最後まで送りきった回数で数える。動作確認で自分から IPA を取ると、iPad が取る前に数えられてしまうので、ページか設定ファイルだけを取って確かめる
+- `link` は IPA を最後まで送りきったことを記録するだけで、配信は2時間続く。動作確認で自分から IPA を取ると「送りきった」と記録されて iPad が取ったかどうかがログから分からなくなるので、ページと設定ファイルを取り、IPA は HEAD で長さだけ確かめる
 
 ## QB のページで拡張機能が何も出さない時（2026-11-04）
 - 症状: iPad の Safari で QB の問題ページを開いても、UW Support の白いタブ（右端の真ん中）も、白い丸のコピーボタン（右下）も、左上の設定ボタンも出ない。機能拡張の管理画面では両方オン
